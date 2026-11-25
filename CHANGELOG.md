@@ -25,7 +25,12 @@ minute" → window saved on the robot → Brain killed → `/mio/say` "Check the
 due, the firing waiting on disk → Brain back → recorded once, outbox empty → gateway restarted → the
 schedule restored and nothing announced again. `cargo test`: 28 + 3 conformance.
 
-**Not done:** nothing speaks `/mio/say` yet (`mio_voice`, H4.0 / PR #6); `voice.speak` is still refused.
+**The Brain is heard aloud.** `voice.speak` is now said on `/mio/say` too — but only while a speaker
+is subscribed there (`mio_voice`'s `mio_say`, branch `feat/voice-say`); with none, it is refused as
+before, at once. The manifest's `local-voice` follows the same check: `degraded`, "speaks, but does
+not listen yet", while a speaker is up, `unavailable` otherwise. Run in Gazebo: "say salam in urdu"
+→ heard in Urdu ("سلام", 103 ms to synthesise), then English; a one-minute reminder spoken 0.8 s after
+it was due and recorded once by the Brain.
 
 ## 2026-11-23 — H3.3: the outbox, proven in Gazebo across an outage
 

@@ -175,6 +175,7 @@ pub struct Session {
     goal: Option<Goal>,
     fault: Option<String>, // a fault standing on the robot (`TIP_OVER`, ...)
     nav_ready: bool,       // Nav2 is there to take a goal
+    voice_ready: bool,     // a speaker is listening on /mio/say
     pose: Option<Pose>,    // the last place the robot reported being
     seen: HashMap<String, (Seen, Duration)>,
     outbox: VecDeque<Value>, // events the Brain has not confirmed, oldest first
@@ -201,6 +202,7 @@ impl Session {
             goal: None,
             fault: None,
             nav_ready: false,
+            voice_ready: false,
             pose: None,
             seen: HashMap::new(),
             outbox: VecDeque::new(),
@@ -548,7 +550,17 @@ impl Session {
             },
             // On the list and addressed to a Heart, but not on this robot yet. An ACK that says no
             // is answered at once; an error would leave the Brain waiting out its timeout.
-            ("voice.speak", _) => refusal("local_voice_unavailable"),
+            // Said by the robot's own speaker, if one is listening; otherwise refused at once.
+            ("voice.speak", _) => match payload["text"].as_str().map(str::trim) {
+                Some(text) if self.voice_ready && !text.is_empty() => {
+                    let say = Out::Robot(Robot::Say { text: text.into() });
+                    let done = json!({ "accepted": true, "exec_status": "completed" });
+                    let mut out = self.answer(&key, &topic, &corr_id, done, now);
+                    out.push(say);
+                    return out;
+                }
+                _ => refusal("local_voice_unavailable"),
+            },
             _ => refusal("unsupported"),
         };
         self.answer(&key, &topic, &corr_id, answer, now)
@@ -673,6 +685,12 @@ impl Session {
     }
 
     /// Nav2 came up, or went away.
+    /// A speaker started or stopped listening on /mio/say.
+    pub fn voice_ready(&mut self, ready: bool, now: Now) -> Vec<Out> {
+        self.voice_ready = ready;
+        self.publish_manifest(now)
+    }
+
     pub fn nav_ready(&mut self, ready: bool, now: Now) -> Vec<Out> {
         self.nav_ready = ready;
         self.publish_manifest(now)
@@ -695,7 +713,12 @@ impl Session {
             "driving": driving,
             "docking": unavailable("docking is not built yet".into()),
             "recording": unavailable("recording is not built yet".into()),
-            "local-voice": unavailable("the offline voice is not on the robot yet".into()),
+            // A speaker alone is not the offline voice: it says, it does not yet hear.
+            "local-voice": if self.voice_ready {
+                json!({ "state": "degraded", "note": "speaks, but does not listen yet" })
+            } else {
+                unavailable("no speaker is running on the robot".into())
+            },
             // The robot keeps its own copy of the next 72 h and fires it on its own clock.
             "reminders": json!({ "state": "available" }),
             "robot-health": fault.map_or(json!({ "state": "available" }), unavailable),
@@ -1565,6 +1588,41 @@ mod tests {
         let outs = sent(&session.inbound(&bad, at(200)));
         assert_eq!(outs[0]["kind"], "ERR");
         assert_eq!(outs[0]["payload"]["reason"], "malformed");
+    }
+
+    #[test]
+    fn the_brain_is_heard_aloud_only_while_a_speaker_is_listening() {
+        let mut session = welcomed();
+        let speak = |id: &str| {
+            cmd(
+                "voice.speak",
+                id,
+                id,
+                json!({ "text": "salam", "lang": "ur" }),
+            )
+        };
+        let outs = session.inbound(&speak("S1"), at(100));
+        assert_eq!(
+            sent(&outs)[0]["payload"]["reason"],
+            "local_voice_unavailable"
+        );
+        assert!(says(&outs).is_empty());
+
+        let manifest = sent(&session.voice_ready(true, at(200)));
+        assert_eq!(
+            manifest[0]["payload"]["capabilities"]["local-voice"]["state"],
+            "degraded"
+        );
+        let outs = session.inbound(&speak("S2"), at(300));
+        assert_eq!(sent(&outs)[0]["payload"]["accepted"], true);
+        assert_eq!(says(&outs), vec!["salam"]);
+
+        session.voice_ready(false, at(400));
+        let outs = session.inbound(&speak("S3"), at(500));
+        assert_eq!(
+            sent(&outs)[0]["payload"]["reason"],
+            "local_voice_unavailable"
+        );
     }
 
     #[test]

@@ -35,6 +35,7 @@ const SUPERVISOR_SILENT: &str = "SAFETY_SUPERVISOR_NO_DATA";
 /// What the robot half tells the link half.
 enum FromRobot {
     NavReady(bool),
+    VoiceReady(bool),
     GoalAnswered {
         corr_id: String,
         accepted: bool,
@@ -58,6 +59,7 @@ struct Watch {
     reported: Option<String>,      // the fault it reported, if any
     fault: Option<Option<String>>, // what the link was last told
     nav_ready: Option<bool>,
+    voice_ready: Option<bool>,
 }
 
 fn now(start: Instant) -> Now {
@@ -256,6 +258,7 @@ fn main() -> Result<(), RclrsError> {
         reported: None,
         fault: None,
         nav_ready: None,
+        voice_ready: None,
     });
 
     let _health = worker.create_subscription(
@@ -270,7 +273,10 @@ fn main() -> Result<(), RclrsError> {
         },
     )?;
 
-    let (tx, client) = (to_link.clone(), navigate.clone());
+    // What the robot says aloud: a reminder due, or the Brain's `voice.speak`. The speaker
+    // (`mio_voice`'s `mio_say`) speaks it; the voice counts as there only while one is subscribed.
+    let say = node.create_publisher::<Text>("mio/say")?;
+    let (tx, client, speaker) = (to_link.clone(), navigate.clone(), say.clone());
     let _watchdog =
         worker.create_timer_repeating(Duration::from_millis(500), move |watch: &mut Watch| {
             let silent = watch.heard.unwrap_or(start).elapsed() > SUPERVISOR_SILENT_AFTER;
@@ -288,6 +294,11 @@ fn main() -> Result<(), RclrsError> {
                 watch.nav_ready = Some(ready);
                 let _ = tx.send(FromRobot::NavReady(ready));
             }
+            let voice = speaker.get_subscription_count().unwrap_or(0) > 0;
+            if watch.voice_ready != Some(voice) {
+                watch.voice_ready = Some(voice);
+                let _ = tx.send(FromRobot::VoiceReady(voice));
+            }
         })?;
 
     // AMCL latches its last estimate, so this is known from the moment the robot is localised.
@@ -303,9 +314,6 @@ fn main() -> Result<(), RclrsError> {
         },
     )?;
 
-    // A reminder said aloud. The voice node speaks what arrives here; until it is on the robot the
-    // log is the only one listening.
-    let say = node.create_publisher::<Text>("mio/say")?;
     let say_logger = logger.clone();
     let (tx, commands) = (to_link, executor.commands().clone());
     // `run` keeps going whether or not the promise is kept; the names are only to say so.
@@ -375,7 +383,7 @@ fn main() -> Result<(), RclrsError> {
                     }
                 }
                 Robot::Say { text } => {
-                    log_info!(&say_logger, "reminder: \"{text}\"");
+                    log_info!(&say_logger, "saying: \"{text}\"");
                     if let Err(e) = say.publish(Text { data: text }) {
                         log_error!(&say_logger, "could not publish on /mio/say: {e}");
                     }
@@ -392,6 +400,7 @@ fn main() -> Result<(), RclrsError> {
 fn heard(session: &mut Session, event: FromRobot, now: Now) -> Vec<Out> {
     match event {
         FromRobot::NavReady(ready) => session.nav_ready(ready, now),
+        FromRobot::VoiceReady(ready) => session.voice_ready(ready, now),
         FromRobot::GoalAnswered { corr_id, accepted } => {
             session.goal_answered(&corr_id, accepted, now)
         }
