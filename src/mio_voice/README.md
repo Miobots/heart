@@ -80,6 +80,24 @@ Needs `nlohmann-json3-dev`, `cmake`, a C++17 compiler, and `arecord`/`aplay` at 
 Everything large lives under `~/.cache/mio_voice` (override with `MIO_VOICE_HOME`), outside the
 repo.
 
+## The speaker as a ROS node — `mio_say`
+
+The first slice of H4.4, built only when ROS 2 is sourced at configure time (the standalone build
+above still needs no ROS):
+
+```bash
+source /opt/ros/lyrical/setup.bash
+cmake -S . -B ~/.cache/mio_voice/build-ros -DPython3_EXECUTABLE=/usr/bin/python3
+cmake --build ~/.cache/mio_voice/build-ros -j4 --target mio_say
+~/.cache/mio_voice/build-ros/mio_say          # speaks every line on /mio/say
+```
+
+It speaks each `std_msgs/String` on `/mio/say`, offline, one at a time — Urdu when the text is in
+Arabic script, English otherwise, the same rule as `say`. `mio_gateway` publishes there when a
+reminder is due and for the Brain's `voice.speak`, and reports the voice as available only while
+this node is subscribed. No barge-in, ducking or priorities yet: that is the rest of H4.4. Parameters:
+`voice_home` (default `$MIO_VOICE_HOME` or `~/.cache/mio_voice`), `play_cmd` (default `aplay`).
+
 ## Use
 
 ```bash
