@@ -41,12 +41,37 @@ fn number(value: Option<&Value>) -> bool {
     value.and_then(Value::as_f64).is_some_and(f64::is_finite)
 }
 
+/// A non-negative whole number as the TypeScript side sees it. `JSON.parse` reads `2.0` as `2`, so
+/// TypeScript cannot refuse it, and neither may this: every integer field is read through here.
+pub fn whole(value: Option<&Value>) -> Option<u64> {
+    let value = value?;
+    value.as_u64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n < u64::MAX as f64)
+            .map(|n| n as u64)
+    })
+}
+
 fn positive_int(value: Option<&Value>) -> bool {
-    value.and_then(Value::as_u64).is_some_and(|n| n > 0)
+    whole(value).is_some_and(|n| n > 0)
 }
 
 fn count(value: Option<&Value>) -> bool {
-    value.and_then(Value::as_u64).is_some()
+    whole(value).is_some()
+}
+
+/// `^[A-Za-z0-9_-]{1,64}$`, protocol's `ID_PATTERN`: an id that is also a key or a path segment.
+fn id(value: Option<&Value>) -> bool {
+    value.and_then(Value::as_str).is_some_and(|s| {
+        (1..=64).contains(&s.len())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    })
+}
+
+fn optional_id(obj: &Map<String, Value>, key: &str) -> bool {
+    !obj.contains_key(key) || id(obj.get(key))
 }
 
 fn boolean(value: Option<&Value>) -> bool {
@@ -143,7 +168,8 @@ fn rpc_valid(topic: &str, payload: &Map<String, Value>) -> bool {
             }
             payload.get("error").and_then(record).is_some_and(|err| {
                 err.get("code")
-                    .is_some_and(|n| n.as_i64().is_some() || n.as_u64().is_some())
+                    .and_then(Value::as_f64)
+                    .is_some_and(|n| n.fract() == 0.0)
                     && text(err.get("message"))
                     && err.get("data").is_none_or(|v| json_value(v, 0))
             })
@@ -239,17 +265,14 @@ fn payload_valid(topic: &str, payload: &Map<String, Value>) -> bool {
                 && pose(get("pose"))
                 && optional_text(payload, "region_id")
                 && optional_text(payload, "thumbnail_url")
-                && optional_text(payload, "capture_id")
+                && optional_id(payload, "capture_id")
         }
         "obs.capture" => {
-            text(get("capture_id"))
+            id(get("capture_id"))
                 && pose(get("pose"))
                 && optional_text(payload, "region_id")
                 && get("image").and_then(record).is_some_and(|image| {
-                    image
-                        .get("bytes")
-                        .and_then(Value::as_u64)
-                        .is_some_and(|n| n > 0 && n <= CAPTURE_MAX_BYTES)
+                    whole(image.get("bytes")).is_some_and(|n| n > 0 && n <= CAPTURE_MAX_BYTES)
                         && one_of(
                             image.get("mime"),
                             &["image/jpeg", "image/png", "image/webp"],
@@ -289,7 +312,7 @@ fn payload_valid(topic: &str, payload: &Map<String, Value>) -> bool {
                 && count(get("attempts"))
                 && optional_text(payload, "reason")
                 && optional_pose(payload, "pose")
-                && optional_text(payload, "capture_id")
+                && optional_id(payload, "capture_id")
         }
         "patrol.start" => {
             text(get("patrol_id"))
@@ -347,10 +370,8 @@ fn payload_valid(topic: &str, payload: &Map<String, Value>) -> bool {
 }
 
 fn map_valid(payload: &Map<String, Value>) -> bool {
-    let (Some(width), Some(height)) = (
-        payload.get("width").and_then(Value::as_u64),
-        payload.get("height").and_then(Value::as_u64),
-    ) else {
+    let (Some(width), Some(height)) = (whole(payload.get("width")), whole(payload.get("height")))
+    else {
         return false;
     };
     if width == 0
@@ -377,10 +398,10 @@ fn map_valid(payload: &Map<String, Value>) -> bool {
     }
     let mut total = 0_u64;
     for pair in cells.chunks_exact(2) {
-        if !matches!(pair[0].as_u64(), Some(0..=2)) || !positive_int(Some(&pair[1])) {
+        let (Some(0..=2), Some(run @ 1..)) = (whole(Some(&pair[0])), whole(Some(&pair[1]))) else {
             return false;
-        }
-        total = total.saturating_add(pair[1].as_u64().unwrap());
+        };
+        total = total.saturating_add(run);
     }
     total == width * height
 }
@@ -422,11 +443,7 @@ pub fn decode(raw: &[u8]) -> Result<Value, WireError> {
     if !allowed_kind(topic, kind) {
         return Err(invalid("kind"));
     }
-    if !obj
-        .get("seq")
-        .and_then(Value::as_u64)
-        .is_some_and(|n| n <= u32::MAX as u64)
-    {
+    if !whole(obj.get("seq")).is_some_and(|n| n <= u32::MAX as u64) {
         return Err(invalid("seq"));
     }
     let payload = obj
@@ -498,8 +515,7 @@ pub fn parse_teleop_frame(raw: &str) -> Option<Value> {
             }
         }
         "status"
-            if obj.get("seq").and_then(Value::as_u64).is_some()
-                && obj.get("deadman").and_then(Value::as_bool).is_some() =>
+            if count(obj.get("seq")) && obj.get("deadman").and_then(Value::as_bool).is_some() =>
         {
             for key in ["seq", "deadman"] {
                 frame.insert(key.into(), obj[key].clone());
