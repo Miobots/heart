@@ -5,6 +5,41 @@ found to be wrong. See `HANDOFF.md` for the current state and the next step.
 
 ---
 
+## 2026-11-25 — The robot keeps and fires its own reminders (SIM.H1)
+
+`mio_gateway` takes `sched.window` — the next 72 h of reminders, already expanded by the Brain — and
+replaces whatever it held. It fires each occurrence on the robot's own wall clock, **connected or
+not**: the text goes out on `/mio/say` (`std_msgs/String`, for the voice node to speak) and a
+`sched.fired` event goes through the outbox like any other fact, stamped at the announcement. The
+window and what has fired are written to `schedule_file` (default
+`$XDG_STATE_HOME/mio_gateway/schedule.json`, written whole and renamed), so a restart neither forgets a
+reminder nor repeats one. A moment that passed while the robot was off is announced up to 15 min late
+and not after (`LATE_GRACE_MS`; a missed one is not reported yet — no topic for it). The manifest now
+says `reminders: available`.
+
+The logic is in `session.rs` (`clock()`, `restore_schedule()`); `main.rs` calls `clock()` every
+second, and `offline()` now keeps calling it while a dial hangs or the link is down.
+
+Run in Gazebo against Brain `feat/reminders` (vault STATUS has it): "remind me to check the oven in one
+minute" → window saved on the robot → Brain killed → `/mio/say` "Check the oven" 0.64 s after it was
+due, the firing waiting on disk → Brain back → recorded once, outbox empty → gateway restarted → the
+schedule restored and nothing announced again. `cargo test`: 28 + 3 conformance.
+
+**The Brain is heard aloud.** `voice.speak` is now said on `/mio/say` too — but only while a speaker
+is subscribed there (`mio_voice`'s `mio_say`, branch `feat/voice-say`); with none, it is refused as
+before, at once. The manifest's `local-voice` follows the same check: `degraded`, "speaks, but does
+not listen yet", while a speaker is up, `unavailable` otherwise. Run in Gazebo: "say salam in urdu"
+→ heard in Urdu ("سلام", 103 ms to synthesise), then English; a one-minute reminder spoken 0.8 s after
+it was due and recorded once by the Brain.
+
+**Fixed after review.** (1) A reminder due in the same second the link was declared dead was marked
+fired but never said nor stored: `talk()` dropped every output after `Close`, and after a failed send.
+It now runs `clock()` before `tick()` and handles every output that is not for the wire (disk, robot)
+before it sends anything or closes. (2) An occurrence stayed in the schedule after it was handled, so
+once `fired` forgot it (4 days) it came due again and the schedule file was rewritten every second;
+`clock()` now drops each moment from the schedule once handled. (3) A `voice.speak` with empty text
+is refused as `invalid_speak_payload` (as the Fake Heart does), not `local_voice_unavailable`. (4)
+`schedule_file` is fsynced before the rename. `cargo test`: 30 + 3 conformance.
 ## 2026-11-25 — A face camera, a whole house to drive in, and its map
 
 The robot has a forward camera (`mio_description/urdf/sensors/camera.xacro`: 640×480, 15 Hz, ~70°,
