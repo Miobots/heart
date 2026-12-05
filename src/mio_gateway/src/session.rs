@@ -5,7 +5,7 @@
 //! the difference is noted at the line that follows the Brain. Where this file and a conformance
 //! vector disagree, the vector is the bug report.
 
-use crate::{decode, known_topic, queues_in_outbox};
+use crate::{decode, known_topic, queues_in_outbox, whole};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
@@ -772,7 +772,7 @@ impl Session {
         }
         let shutter = Now {
             mono: now.mono,
-            wall_ms: shot["t_wall_ms"].as_u64().unwrap_or(now.wall_ms),
+            wall_ms: whole(Some(&shot["t_wall_ms"])).unwrap_or(now.wall_ms),
         };
         let probe = json!({
             "msg_id": "probe", "corr_id": "probe", "t_mono_ns": "1", "t_wall_ms": shutter.wall_ms,
@@ -1989,6 +1989,11 @@ mod tests {
             session.uploaded("01BAD", Some(409), at(10)),
             [Out::DropPicture("01BAD".into())]
         );
+        let mut whole_float = shot("01F");
+        whole_float["t_wall_ms"] = json!((WALL - 60_000) as f64);
+        whole_float["image"]["width"] = json!(640.0);
+        let event = sent(&session.capture(&whole_float, at(0)).unwrap())[0].clone();
+        assert_eq!(event["t_wall_ms"], WALL - 60_000, "2.0 is a whole number");
         let mut bad = shot("01X");
         bad["image"]["sha256"] = json!("not-a-hash");
         assert!(session.capture(&bad, at(0)).is_err());
