@@ -811,15 +811,8 @@ impl Session {
             "patrol_unavailable"
         } else if !self.nav_ready {
             "navigation_unavailable"
-        } else if self.dock.is_some()
-            || matches!(
-                self.dock_state.as_str(),
-                "docking" | "backing_off" | "undocking"
-            )
-        {
-            "docking"
-        } else if self.dock_state == "docked" || self.charging {
-            "docked"
+        } else if let Some(why) = self.on_the_dock() {
+            why
         } else if self.battery_low {
             "low_battery"
         } else if self.goal.is_some() {
@@ -832,6 +825,23 @@ impl Session {
             ));
         };
         Err(refusal(why))
+    }
+
+    /// Why nothing else may drive now: a dock run has the wheels (`docking`), or the robot is on
+    /// its contacts (`docked`). Two goals at once would interleave on /cmd_vel; leaving the dock is
+    /// `dock.undock`'s, which backs off the contacts the way a goal would not.
+    fn on_the_dock(&self) -> Option<&'static str> {
+        let running = matches!(
+            self.dock_state.as_str(),
+            "docking" | "backing_off" | "undocking"
+        );
+        if self.dock.is_some() || running {
+            Some("docking")
+        } else if self.dock_state == "docked" || self.charging {
+            Some("docked")
+        } else {
+            None
+        }
     }
 
     /// Where a `nav.goto` wants the robot, or the refusal it gets instead.
@@ -856,6 +866,9 @@ impl Session {
         }
         if !self.nav_ready {
             return Err(refusal("navigation_unavailable"));
+        }
+        if let Some(why) = self.on_the_dock() {
+            return Err(refusal(why));
         }
         if self.goal.is_some() {
             return Err(refusal("navigation_goal_active"));
@@ -968,13 +981,13 @@ impl Session {
         self.publish_manifest(now)
     }
 
-    /// Nav2 came up, or went away.
+    /// bt_navigator became active (it takes goals), or stopped being.
     pub fn nav_ready(&mut self, ready: bool, now: Now) -> Vec<Out> {
         self.nav_ready = ready;
         self.publish_manifest(now)
     }
 
-    /// mio_power (`/mio/dock`) came up, or went away.
+    /// mio_power (`/mio/dock`) is up and the docking server active, or one of them no longer is.
     pub fn docking_ready(&mut self, ready: bool, now: Now) -> Vec<Out> {
         self.docking_ready = ready;
         self.publish_manifest(now)
@@ -1037,11 +1050,19 @@ impl Session {
             return Vec::new();
         }
         if self.dock.is_none() {
-            // Nobody asked: the robot docks on its own only when its battery is low (UC-2). An
-            // undock nobody asked for came from the command line; it is still a run to report.
+            // Not the Brain's: the robot docking on its own at low battery (UC-2), or a dock or
+            // undock from the command line. mio_power does not say which, so it is `low_battery`
+            // only while mio_power says BATTERY_LOW (always so under its dock threshold, which is
+            // below its warning one). Right after a gateway restart that is not heard yet, and a
+            // latched run reads `command`: a dock reported as asked for, never one invented.
             let fresh = ulid::Ulid::new().to_string();
+            let trigger = if self.battery_low {
+                "low_battery"
+            } else {
+                "command"
+            };
             self.dock = Some(match state {
-                "docking" => DockRun::new(fresh, None, "dock", "low_battery", now),
+                "docking" => DockRun::new(fresh, None, "dock", trigger, now),
                 "undocking" => DockRun::new(fresh, None, "undock", "command", now),
                 _ => return Vec::new(),
             });
@@ -1082,8 +1103,16 @@ impl Session {
     /// mio_power's status on /diagnostics: OK, BATTERY_LOW, or DOCK_FAILED with its reason.
     pub fn docking_diag(&mut self, message: &str, last_failure: &str, now: Now) -> Vec<Out> {
         if message != "DOCK_FAILED" {
-            self.battery_low = message == "BATTERY_LOW";
-            return Vec::new();
+            let low = message == "BATTERY_LOW";
+            let became = low && !self.battery_low;
+            self.battery_low = low;
+            if !became {
+                return Vec::new();
+            }
+            // The robot's own threshold, reported once per crossing; the Brain raises LOW_BATTERY.
+            let payload =
+                json!({ "subsystem": "power", "code": "BATTERY_LOW", "severity": "warning" });
+            return self.event("diag.fault", None, payload, now);
         }
         if self
             .dock
@@ -2318,7 +2347,7 @@ mod tests {
         let outs = events(&session.dock_state("docking", at(300)), "dock.feedback");
         assert_eq!(outs[0]["payload"]["phase"], "approaching");
 
-        session.pose((-1.2, 0.95, 3.14));
+        session.pose((-1.2, 0.95, std::f64::consts::PI));
         let outs = session.dock_state("docked", at(400));
         let result = &events(&outs, "dock.result")[0];
         assert_eq!(
@@ -2329,7 +2358,10 @@ mod tests {
         assert_eq!(result["corr_id"], "D1");
         assert_eq!(result["payload"]["success"], true);
         assert_eq!(result["payload"]["attempts"], 2);
-        assert_eq!(result["payload"]["pose"], json!([-1.2, 0.95, 3.14]));
+        assert_eq!(
+            result["payload"]["pose"],
+            json!([-1.2, 0.95, std::f64::consts::PI])
+        );
         assert!(
             stored(&session.dock_state("docked", at(500))).is_empty(),
             "said once"
@@ -2661,6 +2693,76 @@ mod tests {
         let m = manifest(&session.fault(Some("TIP_OVER".into()), at(300)));
         assert_eq!(m["docking"]["state"], "unavailable");
         assert_eq!(m["patrol"]["reason"], "the robot has a fault: TIP_OVER");
+    }
+
+    #[test]
+    fn a_goal_is_refused_while_a_dock_run_has_the_wheels_or_the_robot_is_docked() {
+        let reason = |outs: &[Out]| sent(outs)[0]["payload"]["reason"].clone();
+        let mut session = ready();
+        // A dock the Brain asked for, before mio_power has even said it started.
+        session.inbound(&cmd("dock.start", "D1", "dock-1", json!({})), at(100));
+        let outs = session.inbound(&goto("N1", "nav-1", "g1"), at(110));
+        assert!(robot(&outs).is_empty(), "nothing reaches Nav2");
+        assert_eq!(reason(&outs), "docking");
+        session.dock_state("docking", at(120));
+        session.dock_answered("D1", true, "docking", at(130));
+        assert_eq!(
+            reason(&session.inbound(&goto("N2", "nav-2", "g2"), at(140))),
+            "docking"
+        );
+        session.dock_state("docked", at(900));
+        assert_eq!(
+            reason(&session.inbound(&goto("N3", "nav-3", "g3"), at(910))),
+            "docked"
+        );
+        // Leaving the dock is undocking too.
+        session.dock_state("undocking", at(1_000));
+        assert_eq!(
+            reason(&session.inbound(&goto("N4", "nav-4", "g4"), at(1_010))),
+            "docking"
+        );
+        session.dock_state("idle", at(1_100));
+        let outs = session.inbound(&goto("N5", "nav-5", "g5"), at(1_110));
+        assert!(matches!(robot(&outs)[..], [Robot::Goto { .. }]));
+    }
+
+    #[test]
+    fn a_dock_nobody_asked_for_is_low_battery_only_while_mio_power_says_so() {
+        let mut session = ready();
+        let outs = session.dock_state("docking", at(100));
+        assert_eq!(
+            events(&outs, "dock.feedback")[0]["payload"]["trigger"],
+            "command"
+        );
+        let mut session = ready();
+        session.docking_diag("BATTERY_LOW", "", at(50));
+        let outs = session.dock_state("docking", at(100));
+        assert_eq!(
+            events(&outs, "dock.feedback")[0]["payload"]["trigger"],
+            "low_battery"
+        );
+    }
+
+    #[test]
+    fn the_robots_own_low_battery_warning_is_reported_once_per_crossing() {
+        let mut session = ready();
+        let outs = session.docking_diag("BATTERY_LOW", "", at(100));
+        assert_eq!(
+            events(&outs, "diag.fault")[0]["payload"],
+            json!({ "subsystem": "power", "code": "BATTERY_LOW", "severity": "warning" })
+        );
+        assert!(session
+            .docking_diag("BATTERY_LOW", "", at(1_100))
+            .is_empty());
+        assert!(session.docking_diag("OK", "", at(2_100)).is_empty());
+        assert_eq!(
+            events(
+                &session.docking_diag("BATTERY_LOW", "", at(3_100)),
+                "diag.fault"
+            )
+            .len(),
+            1
+        );
     }
 
     #[test]
