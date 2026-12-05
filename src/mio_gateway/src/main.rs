@@ -16,6 +16,8 @@ use mio_gateway::session::{Ended, Now, Out, Pose, Robot, Session};
 use rclrs::*;
 use ros_env::diagnostic_msgs::msg::{DiagnosticArray, DiagnosticStatus};
 use ros_env::geometry_msgs::msg::PoseWithCovarianceStamped;
+use ros_env::lifecycle_msgs::msg::State;
+use ros_env::lifecycle_msgs::srv::{GetState, GetState_Request, GetState_Response};
 use ros_env::nav2_msgs::action::{NavigateToPose, NavigateToPose_Goal};
 use ros_env::rcl_interfaces::msg::{Parameter, ParameterType, ParameterValue};
 use ros_env::rcl_interfaces::srv::{SetParameters, SetParameters_Request};
@@ -85,9 +87,7 @@ struct Watch {
     heard: Option<Instant>,        // when the supervisor last reported
     reported: Option<String>,      // the fault it reported, if any
     fault: Option<Option<String>>, // what the link was last told
-    nav_ready: Option<bool>,
     voice_ready: Option<bool>,
-    docking_ready: Option<bool>,
     patrol_ready: Option<bool>,
 }
 
@@ -193,17 +193,8 @@ fn keep(outbox: &mut Option<Outbox>, out: &Out, logger: &Logger) {
 
 fn main() -> Result<(), RclrsError> {
     let start = Instant::now();
-    let context = Context::default_from_env()?;
-    let mut executor = context.create_basic_executor();
+    let mut executor = Context::default_from_env()?.create_basic_executor();
     let node = executor.create_node("mio_gateway")?;
-    // Everything but the Nav2 action client listens on a node of its own, on its own executor.
-    // rclrs 0.8 knows RCL_RET_ACTION_CLIENT_TAKE_FAILED as 2103; ROS 2 Lyrical says 4103. So the
-    // first time another node's Nav2 goal (mio_power, mio_patrol) wakes our action client for
-    // nothing, rclrs takes it for a fatal error and the wait set it shares stops for good: here,
-    // that would silence the battery, docking and patrol. The action client still stops then;
-    // fixing that needs rclrs itself to learn Lyrical's numbers.
-    let mut robot_executor = context.create_basic_executor();
-    let robot = robot_executor.create_node("mio_gateway_robot")?;
     let logger = node.logger().clone();
 
     let url = std::env::var("BRAIN_URL").unwrap_or_else(|_| "ws://127.0.0.1:8080/ws".into());
@@ -297,9 +288,7 @@ fn main() -> Result<(), RclrsError> {
         heard: None,
         reported: None,
         fault: None,
-        nav_ready: None,
         voice_ready: None,
-        docking_ready: None,
         patrol_ready: None,
     });
 
@@ -330,7 +319,7 @@ fn main() -> Result<(), RclrsError> {
     // mio_patrol walks a route. Their latched states are all the gateway needs to report runs.
     let latched = || QoSProfile::default().keep_last(1).transient_local();
     let tx = to_link.clone();
-    let _battery = robot.create_subscription("battery_state", move |b: BatteryState| {
+    let _battery = node.create_subscription("battery_state", move |b: BatteryState| {
         let charging = b.power_supply_status == BatteryState::POWER_SUPPLY_STATUS_CHARGING
             || b.power_supply_status == BatteryState::POWER_SUPPLY_STATUS_FULL;
         let _ = tx.send(FromRobot::Battery {
@@ -341,27 +330,32 @@ fn main() -> Result<(), RclrsError> {
     })?;
     let (tx, log) = (to_link.clone(), logger.clone());
     let _dock_state =
-        robot.create_subscription("/mio/dock/state".qos(latched()), move |m: Text| {
+        node.create_subscription("/mio/dock/state".qos(latched()), move |m: Text| {
             log_info!(&log, "dock: {}", m.data);
             let _ = tx.send(FromRobot::DockState(m.data));
         })?;
     let (tx, log) = (to_link.clone(), logger.clone());
     let _patrol_state =
-        robot.create_subscription("/mio/patrol/state".qos(latched()), move |m: Text| {
+        node.create_subscription("/mio/patrol/state".qos(latched()), move |m: Text| {
             log_info!(&log, "patrol: {}", m.data);
             let _ = tx.send(FromRobot::PatrolState(m.data));
         })?;
-    let dock = robot.create_client::<Trigger>("/mio/dock")?;
-    let undock = robot.create_client::<Trigger>("/mio/undock")?;
-    let patrol_start = robot.create_client::<Trigger>("/mio/patrol/start")?;
-    let patrol_stop = robot.create_client::<Trigger>("/mio/patrol/stop")?;
-    let patrol_route = robot.create_client::<SetParameters>("/mio_patrol/set_parameters")?;
+    let dock = node.create_client::<Trigger>("/mio/dock")?;
+    let undock = node.create_client::<Trigger>("/mio/undock")?;
+    let patrol_start = node.create_client::<Trigger>("/mio/patrol/start")?;
+    let patrol_stop = node.create_client::<Trigger>("/mio/patrol/stop")?;
+    let patrol_route = node.create_client::<SetParameters>("/mio_patrol/set_parameters")?;
+    // An action server exists from the moment its node does; it takes goals only once the node is
+    // active. So "ready" is the lifecycle state, not the server being there.
+    let navigator = node.create_client::<GetState>("/bt_navigator/get_state")?;
+    let docking_server = node.create_client::<GetState>("/docking_server/get_state")?;
 
     // What the robot says aloud: a reminder due, or the Brain's `voice.speak`. The speaker
     // (`mio_voice`'s `mio_say`) speaks it; the voice counts as there only while one is subscribed.
     let say = node.create_publisher::<Text>("mio/say")?;
     let (tx, client, speaker) = (to_link.clone(), navigate.clone(), say.clone());
     let (docker, patroller) = (dock.clone(), patrol_start.clone());
+    let (navigator, docking_server) = (navigator.clone(), docking_server.clone());
     let _watchdog =
         worker.create_timer_repeating(Duration::from_millis(500), move |watch: &mut Watch| {
             let silent = watch.heard.unwrap_or(start).elapsed() > SUPERVISOR_SILENT_AFTER;
@@ -374,21 +368,16 @@ fn main() -> Result<(), RclrsError> {
                 watch.fault = Some(fault.clone());
                 let _ = tx.send(FromRobot::Fault(fault));
             }
-            let ready = client.server_is_available().unwrap_or(false);
-            if watch.nav_ready != Some(ready) {
-                watch.nav_ready = Some(ready);
-                let _ = tx.send(FromRobot::NavReady(ready));
-            }
+            // The session sends a manifest only when it changes, so these say it every tick.
+            let nav_up = client.server_is_available().unwrap_or(false);
+            when_active(&navigator, nav_up, &tx, FromRobot::NavReady);
             let voice = speaker.get_subscription_count().unwrap_or(0) > 0;
             if watch.voice_ready != Some(voice) {
                 watch.voice_ready = Some(voice);
                 let _ = tx.send(FromRobot::VoiceReady(voice));
             }
-            let docking = docker.service_is_ready().unwrap_or(false);
-            if watch.docking_ready != Some(docking) {
-                watch.docking_ready = Some(docking);
-                let _ = tx.send(FromRobot::DockingReady(docking));
-            }
+            let docking_up = docker.service_is_ready().unwrap_or(false);
+            when_active(&docking_server, docking_up, &tx, FromRobot::DockingReady);
             let patrol = patroller.service_is_ready().unwrap_or(false);
             if watch.patrol_ready != Some(patrol) {
                 watch.patrol_ready = Some(patrol);
@@ -398,7 +387,7 @@ fn main() -> Result<(), RclrsError> {
 
     // AMCL latches its last estimate, so this is known from the moment the robot is localised.
     let tx = to_link.clone();
-    let _pose = robot.create_subscription(
+    let _pose = node.create_subscription(
         "amcl_pose".qos(QoSProfile::default().transient_local()),
         move |estimate: PoseWithCovarianceStamped| {
             let (p, q) = (
@@ -530,14 +519,29 @@ fn main() -> Result<(), RclrsError> {
         }
     });
 
-    let robot_logger = logger.clone();
-    std::thread::spawn(move || {
-        for e in robot_executor.spin(SpinOptions::default()) {
-            log_error!(&robot_logger, "the robot's wait set stopped: {e}");
-        }
-    });
     executor.spin(SpinOptions::default()).first_error()?;
     Ok(())
+}
+
+/// Says `ready(true)` once the lifecycle node behind `state` is active and `up` holds too, and
+/// `ready(false)` otherwise. A node that has gone away says false at once, not after a call.
+fn when_active(
+    state: &Client<GetState>,
+    up: bool,
+    tx: &UnboundedSender<FromRobot>,
+    ready: fn(bool) -> FromRobot,
+) {
+    if !up || !state.service_is_ready().unwrap_or(false) {
+        let _ = tx.send(ready(false));
+        return;
+    }
+    let answer = tx.clone();
+    let asked = state.call_then(&GetState_Request::default(), move |r: GetState_Response| {
+        let _ = answer.send(ready(r.current_state.id == State::PRIMARY_STATE_ACTIVE));
+    });
+    if asked.is_err() {
+        let _ = tx.send(ready(false));
+    }
 }
 
 /// Calls a std_srvs/Trigger: whether it said yes, and its message. Whether the service is there is
