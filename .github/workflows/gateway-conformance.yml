@@ -33,3 +33,14 @@ jobs:
       - run: cargo fmt --manifest-path miobots-heart/src/mio_safety_supervisor/Cargo.toml -- --check
       - run: cargo test --manifest-path miobots-heart/src/mio_gateway/Cargo.toml --locked
       - run: miobots-heart/.claude/hooks/guard.test.sh
+  voice-core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y nlohmann-json3-dev
+      - run: cmake -S src/mio_voice -B build -DMIO_VOICE_CORE_ONLY=ON
+      - run: cmake --build build -j4
+      - run: ctest --test-dir build --output-on-failure
