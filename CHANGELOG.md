@@ -5,6 +5,48 @@ found to be wrong. See `HANDOFF.md` for the current state and the next step.
 
 ---
 
+## 2026-12-06 — Dock, battery and patrol: second-review fixes (PR #20)
+
+- **A fault before a goal is accepted no longer leaves it running.** `mio_power` cancels a dock,
+  back-off or undock goal that arrives after the state has moved on (a supervisor fault sets idle
+  while the goal is in flight), cancels the undock on a fault too, forgets cancelled goals and
+  ignores their late results, so one cannot end a docking started after it.
+- **An undock failure is its own failure:** ERROR `UNDOCK_FAILED` with its own `last_failure`, not
+  `DOCK_FAILED` with the previous docking's reason.
+- **Patrol and Nav2 not taking goals.** bt_navigator's action server answers, and refuses every goal,
+  before it is active, so `action_server_is_ready()` let a patrol through that then "missed" every
+  place. `mio_patrol` now asks `/bt_navigator/get_state` every 2 s and refuses to start
+  (`navigation_unavailable: Nav2 is not active`) until it is active; a goal Nav2 refuses ends the
+  patrol `failed`, reason `navigation_unavailable`, instead of skipping places. An ended patrol has a
+  `reason` (asked, docking, fault, cancelled, navigation_unavailable). A supervisor fault ends it
+  `preempted`, reason `fault`, rather than marking the rest missed. It does not start while the
+  supervisor holds the wheels, or while docking, docked or undocking: undock first. Refusing is
+  simpler than undocking by itself, and keeps the undock's failure where it is reported.
+- **5 % (HEART_DECISIONS 26's safe shutdown), as a stop.** Below `shutdown_battery` (5 %), not
+  charging, `mio_power` says "My battery is almost empty. I am stopping here; please put me on my
+  charger.", reports ERROR `BATTERY_CRITICAL`, cancels every Nav2 goal (anyone's, for as long as it
+  stays there) and starts no docking or undocking. It does not power anything off: that is the power
+  board's job, and there is no power board yet.
+- `sim_checks.sh`: `grep -q active` also matched `inactive`; now `^active`. `DOCK_FAILED` also matched
+  `UNDOCK_FAILED`; now `message: DOCK_FAILED`. New checks `early` (a patrol asked for before Nav2 is
+  active) and `critical` (5 %). `blocked` retries dropping the box (`ros_gz_sim create` timed out
+  listing worlds once) and says so if it cannot.
+
+**Measured** (headless small_house, its own ROS domain and Gazebo partition, final build):
+`CHECKS="patrol low"` at real-time factor 1.0: patrol done, nothing missed, 52 s; BATTERY_LOW at
+24.91 % with nothing said; the line at 14.87 %; patrol `preempted`, reason `docking`; docked and
+charging. `CHECKS="early blocked critical"` at real-time factor 0.58: start refused while
+bt_navigator was `inactive [2]`; blocked dock: six server retries over two `dock_robot` calls, then
+the give-up line and `DOCK_FAILED`, 136 s; at 3.99 % the shutdown line, `BATTERY_CRITICAL`, the
+patrol `preempted` (reason `cancelled`), 0.0 m moved in 3 s, a new goal cancelled and `/mio/dock`
+answered "battery critical: not moving".
+
+**Deferred, not implemented:** HEART_DECISIONS 26's "refuse a new long goal below the margin needed
+to reach the dock". Nothing refuses a goal on the battery level yet; the 15 % return cancels it
+instead. It needs an estimate of the energy to reach the dock from the goal, which nothing has.
+
+---
+
 ## 2026-12-05 — A dock, a battery, docking with a failure ladder, low-battery return and patrol (sim)
 
 S4's robot side, in simulation (vault `SIM_PLAN.md`: SIM.H5, SIM.H8, H6.1/H6.3, SIM.H9, H9.1). No
@@ -86,7 +128,8 @@ until the parsed file was given a name.
   repo but not installed here (needs `sudo apt install`). Until then the dock is found by its known
   pose, so docking is only as good as AMCL; the dock's face is a plain placeholder, not a tag.
 - No photo with the give-up (the camera exists; the gateway wiring comes later).
-- Patrol does not undock first; the round robot simply drives out of the dock.
+- Patrol does not undock first: since the second review it refuses to start while docked or
+  undocking ("undock first").
 - The gateway does not yet expose any of this (dock, battery, patrol) on the wire.
 
 ---

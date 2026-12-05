@@ -15,6 +15,10 @@
 // whatever Nav2 goal it has (a patrol, a "go to the kitchen"), says `low_battery_line` and docks. Cancel, not finish: a
 // goal can be long and the margin to reach the dock is what the threshold is for. It does this
 // once per discharge — it re-arms when the level is back above `low_battery_clear` or it charges.
+// Below `shutdown_battery` (5 %), not charging, it stops: says `shutdown_line`, reports ERROR
+// BATTERY_CRITICAL, cancels every Nav2 goal (anyone's, as long as it stays there) and starts no
+// docking or undocking. Powering off is the real power board's job, not this node's.
+// Not done: HEART_DECISIONS 26's "refuse a new long goal below the margin needed to reach the dock".
 //
 // It never fights the safety supervisor: while the supervisor reports a fault no docking starts,
 // and one in progress is cancelled (the wheels are held anyway). A low-battery return waits for
@@ -24,8 +28,9 @@
 //   /mio/dock, /mio/undock          std_srvs/Trigger   start docking (with the ladder) / undocking
 //   /mio/dock/state                 std_msgs/String    idle | docking | backing_off | docked |
 //                                                      undocking | failed   (latched)
-//   /diagnostics                    name "mio_docking": OK, WARN BATTERY_LOW, ERROR DOCK_FAILED
-//   /mio/say                        std_msgs/String    the low-battery line and the give-up line
+//   /diagnostics                    name "mio_docking": OK, WARN BATTERY_LOW, ERROR DOCK_FAILED |
+//                                                      UNDOCK_FAILED | BATTERY_CRITICAL
+//   /mio/say                        std_msgs/String    the low-battery, give-up and shutdown lines
 #include <cmath>
 #include <string>
 
@@ -60,6 +65,7 @@ public:
     warn_ = declare_parameter("warn_battery", 25.0);
     low_ = declare_parameter("low_battery", 15.0);
     clear_ = declare_parameter("low_battery_clear", 30.0);
+    shutdown_ = declare_parameter("shutdown_battery", 5.0);
     reapproaches_ = declare_parameter("reapproaches", 1);
     backoff_ = declare_parameter("backoff_distance", 1.2);  // m out from the dock
     side_ = declare_parameter("backoff_side", 0.4);  // m to one side of its axis
@@ -67,6 +73,8 @@ public:
     low_line_ = declare_parameter("low_battery_line", std::string("Excuse me, I need to charge."));
     give_up_line_ = declare_parameter(
       "give_up_line", std::string("I could not get onto my charger. Please help me, I am next to it."));
+    shutdown_line_ = declare_parameter(
+      "shutdown_line", std::string("My battery is almost empty. I am stopping here; please put me on my charger."));
     load_dock(declare_parameter("docks_file", std::string()));
 
     say_ = create_publisher<std_msgs::msg::String>("/mio/say", 10);
@@ -106,6 +114,9 @@ public:
         for (const auto & g : a.status_list) {
           nav_busy_ |= g.status == GoalStatus::STATUS_ACCEPTED ||
           g.status == GoalStatus::STATUS_EXECUTING || g.status == GoalStatus::STATUS_CANCELING;
+          if (critical() && (g.status == GoalStatus::STATUS_ACCEPTED || g.status == GoalStatus::STATUS_EXECUTING)) {
+            nav_->async_cancel_all_goals();  // no motion below the shutdown level, whoever asks
+          }
         }
       });
     timer_ = create_wall_timer(std::chrono::seconds(1), [this] {report();});
@@ -128,12 +139,14 @@ private:
   }
 
   bool busy() const {return state_ == "docking" || state_ == "backing_off" || state_ == "undocking";}
+  bool critical() const {return level_ >= 0 && level_ < shutdown_ && !charging_;}
 
   std::string start_dock(const std::string & why)
   {
     if (dock_id_.empty()) {return "no dock in this world";}
     if (busy()) {return "busy: " + state_;}
     if (fault_) {return "the safety supervisor holds the wheels: " + fault_message_;}
+    if (critical()) {return "battery critical: not moving";}
     if (!dock_->action_server_is_ready()) {return "docking server not ready";}
     RCLCPP_INFO(get_logger(), "docking (%s)", why.c_str());
     round_ = 0;
@@ -158,11 +171,18 @@ private:
     goal.navigate_to_staging_pose = true;
     goal.max_staging_time = 120.0;
     rclcpp_action::Client<DockRobot>::SendGoalOptions o;
+    // A fault (or anything else) can end the docking while the goal is on its way: then the goal
+    // that arrives is cancelled, not kept.
     o.goal_response_callback = [this](auto handle) {
+        if (state_ != "docking") {
+          if (handle) {dock_->async_cancel_goal(handle);}
+          return;
+        }
         dock_goal_ = handle;
         if (!handle) {ladder("the docking server refused the goal");}
       };
     o.result_callback = [this](const rclcpp_action::ClientGoalHandle<DockRobot>::WrappedResult & r) {
+        if (!dock_goal_ || dock_goal_->get_goal_id() != r.goal_id) {return;}  // one cancelled on arrival
         dock_goal_.reset();
         if (state_ != "docking") {return;}
         if (r.code == GoalStatus::SUCCEEDED && r.result->success) {
@@ -199,10 +219,15 @@ private:
     set_state("backing_off");
     rclcpp_action::Client<NavigateToPose>::SendGoalOptions o;
     o.goal_response_callback = [this](auto handle) {
+        if (state_ != "backing_off") {
+          if (handle) {nav_->async_cancel_goal(handle);}
+          return;
+        }
         backoff_goal_ = handle;
         if (!handle) {give_up("could not back off");}
       };
     o.result_callback = [this](const auto & r) {
+        if (!backoff_goal_ || backoff_goal_->get_goal_id() != r.goal_id) {return;}
         backoff_goal_.reset();
         if (state_ != "backing_off") {return;}
         if (r.code == GoalStatus::CANCELED) {set_state("idle"); return;}
@@ -217,6 +242,7 @@ private:
   {
     RCLCPP_ERROR(get_logger(), "giving up docking: %s", why.c_str());
     failure_ = why;
+    failed_code_ = "DOCK_FAILED";
     gave_up_ = true;
     set_state("failed");
     say(give_up_line_);
@@ -228,19 +254,44 @@ private:
     if (busy()) {return "busy: " + state_;}
     if (!charging_ && state_ != "docked") {return "not docked";}
     if (fault_) {return "the safety supervisor holds the wheels: " + fault_message_;}
+    if (critical()) {return "battery critical: not moving";}
     if (!undock_->action_server_is_ready()) {return "docking server not ready";}
     set_state("undocking");
     UndockRobot::Goal goal;
     goal.dock_type = dock_type_;
     goal.max_undocking_time = 30.0;
     rclcpp_action::Client<UndockRobot>::SendGoalOptions o;
+    o.goal_response_callback = [this](auto handle) {
+        if (state_ != "undocking") {
+          if (handle) {undock_->async_cancel_goal(handle);}
+          return;
+        }
+        undock_goal_ = handle;
+        if (!handle) {undock_failed("the docking server refused the goal");}
+      };
     o.result_callback = [this](const auto & r) {
-        const bool ok = r.code == GoalStatus::SUCCEEDED && r.result->success;
-        if (!ok) {RCLCPP_WARN(get_logger(), "undocking failed: %s", r.result->error_msg.c_str());}
-        set_state(ok ? "idle" : "failed");
+        if (!undock_goal_ || undock_goal_->get_goal_id() != r.goal_id) {return;}
+        undock_goal_.reset();
+        if (state_ != "undocking") {return;}  // cancelled meanwhile
+        if (r.code == GoalStatus::SUCCEEDED && r.result->success) {
+          set_state("idle");
+        } else if (r.code == GoalStatus::CANCELED) {
+          set_state("idle");
+        } else {
+          undock_failed("error " + std::to_string(r.result->error_code) + ": " + r.result->error_msg);
+        }
       };
     undock_->async_send_goal(goal, o);
     return "undocking";
+  }
+
+  void undock_failed(const std::string & why)
+  {
+    RCLCPP_WARN(get_logger(), "undocking failed: %s", why.c_str());
+    failure_ = why;
+    failed_code_ = "UNDOCK_FAILED";
+    set_state("failed");
+    report();
   }
 
   void on_battery(const BatteryState & b)
@@ -253,7 +304,18 @@ private:
       if (charging_) {gave_up_ = false;}
     }
     if (state_ == "docked" && !charging_) {set_state("idle");}  // it has left the contacts
-    if (level_ < low_ && !charging_ && !low_handled_ && !gave_up_ && !busy() && !fault_) {
+    if (!critical()) {
+      if (charging_ || level_ > low_) {shutdown_said_ = false;}
+    } else if (!shutdown_said_) {
+      shutdown_said_ = true;
+      RCLCPP_ERROR(get_logger(), "battery at %.1f%%, under %.0f%%: stopping", level_, shutdown_);
+      say(shutdown_line_);
+      stop_goals();  // its own docking goals; the Nav2 ones are anyone's:
+      if (nav_->action_server_is_ready()) {nav_->async_cancel_all_goals();}
+      if (busy()) {set_state("idle");}
+      report();
+    }
+    if (level_ < low_ && !critical() && !charging_ && !low_handled_ && !gave_up_ && !busy() && !fault_) {
       low_handled_ = true;
       RCLCPP_WARN(get_logger(), "battery at %.1f%%, under %.0f%%: going to charge", level_, low_);
       say(low_line_);
@@ -268,11 +330,19 @@ private:
     fault_message_ = message;
     if (fault && !was && busy()) {
       RCLCPP_WARN(get_logger(), "safety supervisor fault (%s): docking stopped", message.c_str());
-      if (dock_goal_) {dock_->async_cancel_goal(dock_goal_);}
-      if (backoff_goal_) {nav_->async_cancel_goal(backoff_goal_);}
+      stop_goals();
       if (state_ != "undocking") {low_handled_ = false;}  // a low-battery return resumes after
       set_state("idle");
     }
+  }
+
+  void stop_goals()
+  {
+    // Forgotten as they are cancelled: their results are then ignored, even if a new goal has started.
+    if (dock_goal_) {dock_->async_cancel_goal(dock_goal_);}
+    if (backoff_goal_) {nav_->async_cancel_goal(backoff_goal_);}
+    if (undock_goal_) {undock_->async_cancel_goal(undock_goal_);}
+    dock_goal_.reset(), backoff_goal_.reset(), undock_goal_.reset();
   }
 
   void report()
@@ -281,8 +351,10 @@ private:
     a.header.stamp = now();
     DiagnosticStatus s;
     s.name = "mio_docking";
-    if (state_ == "failed") {
-      s.level = DiagnosticStatus::ERROR, s.message = "DOCK_FAILED";
+    if (critical()) {
+      s.level = DiagnosticStatus::ERROR, s.message = "BATTERY_CRITICAL";
+    } else if (state_ == "failed") {
+      s.level = DiagnosticStatus::ERROR, s.message = failed_code_;
     } else if (level_ >= 0 && level_ < warn_ && !charging_) {
       s.level = DiagnosticStatus::WARN, s.message = "BATTERY_LOW";
     } else {
@@ -312,11 +384,13 @@ private:
     say_->publish(m);
   }
 
-  double warn_, low_, clear_, backoff_, side_, dock_x_ = 0, dock_y_ = 0, dock_yaw_ = 0, level_ = -1;
+  double warn_, low_, clear_, shutdown_, backoff_, side_, dock_x_ = 0, dock_y_ = 0, dock_yaw_ = 0, level_ = -1;
   int64_t reapproaches_;
   int round_ = 0, wait_ = 0;
-  bool nav_busy_ = false, charging_ = false, low_handled_ = false, gave_up_ = false, fault_ = false;
-  std::string dock_type_, dock_id_, low_line_, give_up_line_, state_, failure_, fault_message_;
+  bool nav_busy_ = false, charging_ = false, low_handled_ = false, gave_up_ = false, fault_ = false,
+    shutdown_said_ = false;
+  std::string dock_type_, dock_id_, low_line_, give_up_line_, shutdown_line_, state_, failure_,
+    failed_code_, fault_message_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr say_, state_pub_;
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_;
   rclcpp_action::Client<DockRobot>::SharedPtr dock_;
@@ -324,6 +398,7 @@ private:
   rclcpp_action::Client<NavigateToPose>::SharedPtr nav_;
   rclcpp_action::ClientGoalHandle<DockRobot>::SharedPtr dock_goal_;
   rclcpp_action::ClientGoalHandle<NavigateToPose>::SharedPtr backoff_goal_;
+  rclcpp_action::ClientGoalHandle<UndockRobot>::SharedPtr undock_goal_;
   rclcpp::Service<Trigger>::SharedPtr dock_srv_, undock_srv_;
   rclcpp::Subscription<BatteryState>::SharedPtr battery_;
   rclcpp::Subscription<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr supervisor_;

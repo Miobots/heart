@@ -30,6 +30,9 @@ public:
     per_metre_ = declare_parameter("drain_per_metre", 0.05);    // % per metre driven
     per_second_ = declare_parameter("drain_per_second", 0.002);  // % per second, always
     charge_per_second_ = declare_parameter("charge_per_second", 0.05);
+    // The contact zone is centred on the first dock of docks_file (mio_docking's dock database, the
+    // docking server's own), not on the mio_dock model in the .sdf: move the dock in one, move it in
+    // the other, or the robot docks where it cannot charge.
     contact_radius_ = declare_parameter("contact_radius", 0.08);  // m from the docked pose
     contact_yaw_ = declare_parameter("contact_yaw_tolerance", 0.35);  // rad
     // 4S Li-ion (HARDWARE.md 11.4): 3.0 V a cell empty, 4.2 V full. Linear in the level: a stand-in.

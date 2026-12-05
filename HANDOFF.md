@@ -130,20 +130,22 @@ gateway will need:
 | `/mio/dock`, `/mio/undock` | `std_srvs/Trigger` | dock with the failure ladder / undock |
 | `/mio/dock/state` | `std_msgs/String`, latched | idle, docking, backing_off, docked, undocking, failed |
 | `/mio/patrol/start`, `/mio/patrol/stop` | `std_srvs/Trigger` | the `route` parameter of `/mio_patrol` |
-| `/mio/patrol/state` | `std_msgs/String`, latched JSON | state, index, of, place, missed |
-| `/diagnostics` | name `mio_docking` | OK, WARN `BATTERY_LOW` (< 25 %), ERROR `DOCK_FAILED` |
+| `/mio/patrol/state` | `std_msgs/String`, latched JSON | state, index, of, place, missed, reason (when it ended) |
+| `/diagnostics` | name `mio_docking` | OK, WARN `BATTERY_LOW` (< 25 %), ERROR `DOCK_FAILED`, `UNDOCK_FAILED`, `BATTERY_CRITICAL` (< 5 %: it stops) |
 | `/mio/say` | `std_msgs/String` | "Excuse me, I need to charge." (< 15 %, then it docks) and the give-up line |
 | `/dock_robot`, `/undock_robot` | Nav2 actions | the docking server itself, without the ladder |
 
 ```bash
 src/mio_docking/scripts/sim_checks.sh [output dir]   # headless; ~10 min; PASS/FAIL per check
 ros2 param set /sim_battery level 14.0               # a low battery on demand (warn 25 %, dock 15 %)
-CHECKS=low src/mio_docking/scripts/sim_checks.sh     # only some checks: patrol stop dock low blocked
+CHECKS=low src/mio_docking/scripts/sim_checks.sh     # only some checks: early patrol stop dock low blocked
 ```
 
 Pending: an AprilTag detector (in the apt repo, not installed — docking uses the dock's known map
 pose meanwhile, so it is only as precise as AMCL), a photo with the give-up, patrol on a schedule,
-and the gateway wiring. Details and the measured runs in `CHANGELOG.md`.
+the gateway wiring, and HEART_DECISIONS 26's "refuse a new long goal below the margin needed to
+reach the dock" (nothing refuses a goal on the battery level yet; the 5 % stop is a stop, not a
+power-off). Details and the measured runs in `CHANGELOG.md`.
 
 ---
 
