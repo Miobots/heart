@@ -1,0 +1,14 @@
+# The live view (SIM.H7): mio_gateway hands the camera stream a ticket the Brain granted in
+# `view.grant`. Only the gateway calls this. The stream serves whoever presents `ticket` until
+# `expires_at_ms`, then closes. Nothing may log `ticket`.
+string ticket
+# The app the Brain granted it to, for the log.
+string app_id
+# Unix epoch milliseconds, wall clock — not ROS time, which is the simulator's in simulation.
+int64 expires_at_ms
+---
+bool accepted
+# Why not, when not: a word the Brain passes on to the app.
+string reason
+# The port the stream is served on, for the gateway's `stream_url`.
+uint16 port

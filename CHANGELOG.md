@@ -5,6 +5,23 @@ found to be wrong. See `HANDOFF.md` for the current state and the next step.
 
 ---
 
+## 2026-12-05 — The live view: the camera on the LAN, to a ticket (SIM.H7)
+
+`mio_media`'s `mjpeg_server` (C++) serves `/camera/image_raw` as MJPEG at `GET /view?ticket=…`
+(parameter `port`, default 8081). It answers `401` without a valid, unexpired ticket (compared in
+constant time), at most `max_viewers` streams (default 2) at `max_fps` (default 10), encodes only
+while someone watches, holds one stream per ticket (a new one replaces the old), and closes the
+stream itself at `expires_at`. It refuses a grant while the camera is silent, and ends a stream
+whose pictures stop — the hook for the H7.3 cut-line, which will stop them in hardware. It never
+speaks the protocol: `mio_gateway` takes `view.grant`, hands the ticket over on `mio/view/grant`
+(`mio_msgs/srv/GrantView`, the first interface in `mio_msgs`), and ACKs with
+`stream_url = http://<view_host>:<port>/view` once the stream has it. `view_host` defaults to the
+address the gateway reaches the Brain from; set it when that is not the address the phone can reach.
+The manifest says `camera-view` only while the stream's service is up. `src/mio_media/scripts/
+stream_proof.sh` checks it without Gazebo; `src/mio_gateway/scripts/app_view.ts` plays the app.
+
+---
+
 ## 2026-12-05 — H4.0 accepted for one speaker; review fixes
 
 `H4.0` is done for one speaker, measured on that person's recordings (HEART_DECISIONS 52). What its

@@ -99,6 +99,7 @@ against pinned commits. Any document saying "Jazzy" is stale.
 | `mio_gateway` | **Rust. Real code.** Talks to Brain, owns the outbox | write |
 | `mio_voice` | Wake word, STT, local model, TTS glue | write the glue, wrap existing libraries |
 | `mio_perception` | Object detection. **Advisory only** | write (Python permitted) |
+| `mio_media` | **C++.** The live view: MJPEG of `/camera/image_raw`, only to a Brain-issued ticket the gateway hands it | write |
 | `mio_msgs` | Interface definitions. No logic at all | definitions only |
 
 **The Rust packages are plain cargo crates, and `./build.sh` builds them** (HEART_DECISIONS 47).

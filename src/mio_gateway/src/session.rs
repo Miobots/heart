@@ -63,6 +63,14 @@ pub enum Robot {
     Say {
         text: String,
     },
+    /// Hand the camera stream a ticket the Brain granted (`view.grant`, SIM.H7). The answer comes
+    /// back as `view_granted` on the same `corr_id`. The ticket goes nowhere else, and is never logged.
+    GrantView {
+        corr_id: String,
+        ticket: String,
+        app_id: String,
+        expires_at: u64,
+    },
 }
 
 /// What a step produces.
@@ -176,6 +184,9 @@ pub struct Session {
     fault: Option<String>, // a fault standing on the robot (`TIP_OVER`, ...)
     nav_ready: bool,       // Nav2 is there to take a goal
     voice_ready: bool,     // a speaker is listening on /mio/say
+    view_ready: bool,      // the camera stream is up to take a ticket
+    view_host: String,     // the robot's LAN address, as the app will dial it
+    views: HashMap<String, (String, Duration)>, // view.grant corr_id -> (its key, when asked)
     pose: Option<Pose>,    // the last place the robot reported being
     seen: HashMap<String, (Seen, Duration)>,
     outbox: VecDeque<Value>, // events the Brain has not confirmed, oldest first
@@ -203,6 +214,9 @@ impl Session {
             fault: None,
             nav_ready: false,
             voice_ready: false,
+            view_ready: false,
+            view_host: String::new(),
+            views: HashMap::new(),
             pose: None,
             seen: HashMap::new(),
             outbox: VecDeque::new(),
@@ -278,7 +292,7 @@ impl Session {
             "protocol_version": PROTOCOL_VERSION,
             "role": "heart",
             "client_wall_ms": now.wall_ms,
-            "capabilities": ["nav.goto", "nav.cancel", "sched.window"],
+            "capabilities": ["nav.goto", "nav.cancel", "sched.window", "view.grant"],
         });
         let mut hello = self.envelope("CMD", "sys.hello", None, payload, now);
         self.hello = hello["corr_id"].as_str().unwrap_or_default().into();
@@ -563,6 +577,24 @@ impl Session {
                 }
                 _ => refusal("local_voice_unavailable"),
             },
+            // The live view (SIM.H7): the ticket goes to the stream, and the ACK waits for the
+            // stream to have taken it. The shape was checked by `decode`; what is left is time.
+            ("view.grant", _) => match payload["expires_at"].as_f64() {
+                Some(at) if at <= now.wall_ms as f64 => refusal("ticket_expired"),
+                _ if !self.view_ready => refusal("camera_unavailable"),
+                _ if self.view_host.is_empty() => refusal("no_lan_address"),
+                expires_at => {
+                    self.views.insert(corr_id.clone(), (key.clone(), now.mono));
+                    self.seen.insert(key, (Seen::Pending, now.mono));
+                    let field = |name: &str| payload[name].as_str().unwrap_or_default().to_owned();
+                    return vec![Out::Robot(Robot::GrantView {
+                        corr_id,
+                        ticket: field("ticket"),
+                        app_id: field("app_id"),
+                        expires_at: expires_at.unwrap_or_default() as u64,
+                    })];
+                }
+            },
             _ => refusal("unsupported"),
         };
         self.answer(&key, &topic, &corr_id, answer, now)
@@ -692,6 +724,44 @@ impl Session {
         self.publish_manifest(now)
     }
 
+    /// The stream took the ticket and serves on `port`, or refused it and says why.
+    pub fn view_granted(
+        &mut self,
+        corr_id: &str,
+        answer: Result<u16, String>,
+        now: Now,
+    ) -> Vec<Out> {
+        let Some((key, _)) = self.views.remove(corr_id) else {
+            return Vec::new();
+        };
+        let payload = match answer {
+            Ok(port) => {
+                // An IPv6 address goes in brackets in a URL.
+                let host = if self.view_host.contains(':') {
+                    format!("[{}]", self.view_host)
+                } else {
+                    self.view_host.clone()
+                };
+                let stream_url = format!("http://{host}:{port}/view");
+                json!({ "accepted": true, "exec_status": "completed", "stream_url": stream_url })
+            }
+            Err(reason) => refusal(&reason),
+        };
+        self.answer(&key, "view.grant", corr_id, payload, now)
+    }
+
+    /// The address the app reaches the robot's stream on: the one the robot reaches the Brain
+    /// from, unless configured.
+    pub fn view_host(&mut self, host: &str) {
+        self.view_host = host.into();
+    }
+
+    /// The camera stream came up, or went away.
+    pub fn view_ready(&mut self, ready: bool, now: Now) -> Vec<Out> {
+        self.view_ready = ready;
+        self.publish_manifest(now)
+    }
+
     /// Nav2 came up, or went away.
     pub fn nav_ready(&mut self, ready: bool, now: Now) -> Vec<Out> {
         self.nav_ready = ready;
@@ -721,6 +791,12 @@ impl Session {
             } else {
                 unavailable("no speaker is running on the robot".into())
             },
+            // LAN only in v1: the app has to be on the robot's network to see the picture.
+            "camera-view": if self.view_ready {
+                json!({ "state": "available", "note": "on the home network only" })
+            } else {
+                unavailable("the camera stream is not running".into())
+            },
             // The robot keeps its own copy of the next 72 h and fires it on its own clock.
             "reminders": json!({ "state": "available" }),
             "robot-health": fault.map_or(json!({ "state": "available" }), unavailable),
@@ -748,6 +824,16 @@ impl Session {
             }));
             let unanswered = refusal("navigation_unavailable");
             out.extend(self.answer(&goal.key, "nav.goto", &goal.corr_id, unanswered, now));
+        }
+        // A stream that never answered: the Brain stops waiting at 5 s, so say no before then.
+        let late: Vec<String> = self
+            .views
+            .iter()
+            .filter(|(_, (_, at))| now.mono.saturating_sub(*at) >= ANSWER_WITHIN)
+            .map(|(corr_id, _)| corr_id.clone())
+            .collect();
+        for corr_id in late {
+            out.extend(self.view_granted(&corr_id, Err("camera_unavailable".into()), now));
         }
         if self.welcomed && now.mono.saturating_sub(self.heartbeat_at) >= HEARTBEAT_EVERY {
             self.heartbeat_at = now.mono;
@@ -1461,6 +1547,129 @@ mod tests {
         assert_eq!(stored(&outs).len(), 1);
     }
 
+    fn grant(corr_id: &str, expires_at: u64) -> Vec<u8> {
+        let ticket = "q3Vb8xN2kLp0RtY7wZ4cHs1mJd6fGe9A";
+        let payload =
+            json!({ "ticket": ticket, "app_id": "synapse-pixel7", "expires_at": expires_at });
+        cmd("view.grant", corr_id, &format!("key-{corr_id}"), payload)
+    }
+
+    #[test]
+    fn a_view_grant_reaches_the_stream_and_the_ack_says_where_it_is_served() {
+        let mut session = welcomed();
+        let manifest = sent(&session.view_ready(true, at(20)));
+        assert_eq!(
+            manifest[0]["payload"]["capabilities"]["camera-view"]["state"],
+            "available"
+        );
+        session.view_host("192.168.1.20");
+
+        let outs = session.inbound(&grant("V1", WALL + 600_000), at(100));
+        assert!(
+            sent(&outs).is_empty(),
+            "no ACK until the stream has the ticket"
+        );
+        assert_eq!(
+            robot(&outs),
+            [Robot::GrantView {
+                corr_id: "V1".into(),
+                ticket: "q3Vb8xN2kLp0RtY7wZ4cHs1mJd6fGe9A".into(),
+                app_id: "synapse-pixel7".into(),
+                expires_at: WALL + 600_000,
+            }]
+        );
+        // A retry while the stream is still answering is not a second grant.
+        assert!(session
+            .inbound(&grant("V1", WALL + 600_000), at(150))
+            .is_empty());
+
+        let acks = sent(&session.view_granted("V1", Ok(8081), at(200)));
+        assert_eq!(acks[0]["kind"], "ACK");
+        assert_eq!(acks[0]["topic"], "view.grant");
+        assert_eq!(acks[0]["corr_id"], "V1");
+        assert_eq!(acks[0]["payload"]["accepted"], true);
+        assert_eq!(
+            acks[0]["payload"]["stream_url"],
+            "http://192.168.1.20:8081/view"
+        );
+        assert!(
+            !acks[0].to_string().contains("q3Vb8x"),
+            "the ticket never echoes back"
+        );
+
+        // A retry after the answer replays it.
+        let replay = sent(&session.inbound(&grant("V1", WALL + 600_000), at(300)));
+        assert_eq!(
+            replay[0]["payload"]["stream_url"],
+            "http://192.168.1.20:8081/view"
+        );
+
+        session.view_host("fe80::1");
+        session.inbound(&grant("V2", WALL + 600_000), at(400));
+        let acks = sent(&session.view_granted("V2", Ok(8081), at(450)));
+        assert_eq!(
+            acks[0]["payload"]["stream_url"],
+            "http://[fe80::1]:8081/view"
+        );
+    }
+
+    #[test]
+    fn a_view_grant_is_refused_when_it_cannot_be_served() {
+        let mut session = welcomed();
+        session.view_host("192.168.1.20");
+        let refused = |outs: &[Out]| sent(outs)[0]["payload"]["reason"].clone();
+
+        // No stream node: refused at once, and the manifest already said so.
+        assert_eq!(
+            refused(&session.inbound(&grant("A", WALL + 600_000), at(100))),
+            "camera_unavailable"
+        );
+
+        session.view_ready(true, at(110));
+        assert_eq!(
+            refused(&session.inbound(&grant("B", WALL + 50), at(100))),
+            "ticket_expired"
+        );
+
+        // The stream said no.
+        session.inbound(&grant("C", WALL + 600_000), at(200));
+        assert_eq!(
+            refused(&session.view_granted("C", Err("no_camera_frames".into()), at(250))),
+            "no_camera_frames"
+        );
+
+        // The stream never answered: refused before the Brain gives up waiting.
+        session.inbound(&grant("D", WALL + 600_000), at(300));
+        assert!(sent(&session.tick(at(1_000)))
+            .iter()
+            .all(|e| e["topic"] != "view.grant"));
+        let late = sent(&session.tick(at(5_300)));
+        let late = on("view.grant", &late);
+        assert_eq!(late[0]["payload"]["reason"], "camera_unavailable");
+        assert!(
+            session.view_granted("D", Ok(8081), at(5_400)).is_empty(),
+            "answered once"
+        );
+
+        // With no address to put in the URL, there is nothing to hand the app.
+        let mut session = welcomed();
+        session.view_ready(true, at(20));
+        assert_eq!(
+            refused(&session.inbound(&grant("E", WALL + 600_000), at(100))),
+            "no_lan_address"
+        );
+
+        // Malformed tickets never get this far: the shared decoder refuses them.
+        let short = cmd(
+            "view.grant",
+            "F",
+            "f",
+            json!({ "ticket": "abc123", "app_id": "a", "expires_at": WALL + 600_000 }),
+        );
+        let outs = sent(&session.inbound(&short, at(200)));
+        assert_eq!(outs[0]["kind"], "ERR");
+    }
+
     #[test]
     fn what_is_not_built_is_refused_and_what_is_not_known_is_an_error() {
         let mut session = welcomed();
@@ -1488,10 +1697,6 @@ mod tests {
 
         // Known to the contract, not built yet (protocol #29): refused, never an error.
         for (topic, payload) in [
-            (
-                "view.grant",
-                json!({ "ticket": "a".repeat(32), "app_id": "app", "expires_at": WALL + 60_000 }),
-            ),
             ("dock.start", json!({})),
             ("dock.undock", json!({})),
             (
