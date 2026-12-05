@@ -38,6 +38,8 @@ pub const FIRED_KEEP_MS: u64 = 4 * 24 * 60 * 60 * 1000;
 pub const OUTBOX_MAX: usize = 10_000;
 /// The longest wait between two tries of one picture's upload. The wait doubles from a second.
 pub const UPLOAD_BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// A Brain that answers `404` to this many tries of a confirmed capture never had it.
+pub const UPLOAD_404_GIVE_UP: u32 = 10;
 
 /// The two clocks every envelope carries (ENVELOPE §7), read by the caller so this stays testable.
 #[derive(Clone, Copy, Debug)]
@@ -808,10 +810,14 @@ impl Session {
 
     /// What the Brain answered to a picture's PUT (`None`: no answer at all). `201` and `200` mean
     /// it has the picture; `409` and `413` mean it never will take these bytes. Either way the
-    /// file goes. Anything else — `401`, `404` before the receipt landed, a 5xx, a dead link — is
-    /// tried again later, and the picture stays on disk.
+    /// file goes. Anything else — `401`, a 5xx, a dead link — is tried again later, and the picture
+    /// stays on disk. So is `404`, but not for ever: the picture goes up only after its receipt, so
+    /// a Brain still saying it never heard of it after UPLOAD_404_GIVE_UP tries has lost it.
     pub fn uploaded(&mut self, capture_id: &str, status: Option<u16>, now: Now) -> Vec<Out> {
-        if matches!(status, Some(200 | 201 | 409 | 413)) {
+        let tries = self.uploads.get(capture_id).map_or(0, |u| u.tries);
+        if matches!(status, Some(200 | 201 | 409 | 413))
+            || (status == Some(404) && tries + 1 >= UPLOAD_404_GIVE_UP)
+        {
             self.uploads.remove(capture_id);
             return vec![Out::DropPicture(capture_id.into())];
         }
@@ -1866,6 +1872,16 @@ mod tests {
         assert!(session.uploaded("01CAP", None, at(1_600)).is_empty());
         assert!(session.uploads(&disk, at(3_000)).is_empty());
         assert_eq!(session.uploads(&disk, at(3_600)).len(), 1);
+
+        // A Brain that keeps saying it never heard of it has lost it: the file goes in the end.
+        let mut lost = welcomed();
+        let disk = vec!["01LOST".to_owned()];
+        let mut dropped = Vec::new();
+        for i in 0..UPLOAD_404_GIVE_UP as u64 {
+            lost.uploads(&disk, at(i * 100_000));
+            dropped = lost.uploaded("01LOST", Some(404), at(i * 100_000 + 1));
+        }
+        assert_eq!(dropped, [Out::DropPicture("01LOST".into())]);
 
         // Stored: the file goes.
         assert_eq!(
