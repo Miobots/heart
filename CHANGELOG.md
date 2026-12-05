@@ -5,6 +5,21 @@ found to be wrong. See `HANDOFF.md` for the current state and the next step.
 
 ---
 
+## 2026-12-06 — The live view, after the second review (SIM.H7, HEART_DECISIONS 54)
+
+A slow loris no longer locks a viewer out: a request has 2.5 s in all, at most 16 connections wait
+to finish asking (a new one evicts the oldest), and they never hold a viewer's slot —
+`stream_proof.sh` runs 24 trickling sockets and still streams. `mio/view/grant` takes a `secret`:
+the stream writes a random key to a 0600 `grant_key_file` at start and refuses a grant without it,
+and the gateway reads it per grant (`view_grant_key_file`). `sim.launch.py` and `navigation.launch.py`
+keep ROS discovery on the machine (`discovery_range`, default `LOCALHOST`). `navigation.launch.py
+gateway:=true` now starts `mjpeg_server` too, with a `view_host` argument; a loopback link address is
+no address for a phone, so grants are refused `no_lan_address` until it is set, and set, the stream
+binds to it. A re-grant extends an open stream; a new session never shows the last one's frame;
+shutdown waits for every connection; a bad `bind_address` says so.
+
+---
+
 ## 2026-12-05 — The live view: the camera on the LAN, to a ticket (SIM.H7)
 
 `mio_media`'s `mjpeg_server` (C++) serves `/camera/image_raw` as MJPEG at `GET /view?ticket=…`

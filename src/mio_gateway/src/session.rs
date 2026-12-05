@@ -186,6 +186,7 @@ pub struct Session {
     voice_ready: bool,     // a speaker is listening on /mio/say
     view_ready: bool,      // the camera stream is up to take a ticket
     view_host: String,     // the robot's LAN address, as the app will dial it
+    view_host_set: String, // `view_host` as configured, which wins over the link's own address
     views: HashMap<String, (String, Duration)>, // view.grant corr_id -> (its key, when asked)
     pose: Option<Pose>,    // the last place the robot reported being
     seen: HashMap<String, (Seen, Duration)>,
@@ -216,6 +217,7 @@ impl Session {
             voice_ready: false,
             view_ready: false,
             view_host: String::new(),
+            view_host_set: String::new(),
             views: HashMap::new(),
             pose: None,
             seen: HashMap::new(),
@@ -750,10 +752,24 @@ impl Session {
         self.answer(&key, "view.grant", corr_id, payload, now)
     }
 
-    /// The address the app reaches the robot's stream on: the one the robot reaches the Brain
-    /// from, unless configured.
-    pub fn view_host(&mut self, host: &str) {
+    /// The address the app reaches the robot's stream on, when set (`view_host`): it then wins
+    /// over whatever `link_from` sees.
+    pub fn configure_view_host(&mut self, host: &str) {
+        self.view_host_set = host.into();
         self.view_host = host.into();
+    }
+
+    /// A link to the Brain left from `local`. Unless configured, that is the address the app
+    /// reaches the stream on — but not loopback (the Brain on the robot's own machine) or unknown,
+    /// which no phone can dial: grants are then refused with `no_lan_address`. Says whether there
+    /// is an address.
+    pub fn link_from(&mut self, local: Option<std::net::IpAddr>) -> bool {
+        self.view_host = match local {
+            _ if !self.view_host_set.is_empty() => self.view_host_set.clone(),
+            Some(ip) if !ip.is_loopback() && !ip.is_unspecified() => ip.to_string(),
+            _ => String::new(),
+        };
+        !self.view_host.is_empty()
     }
 
     /// The camera stream came up, or went away.
@@ -1562,7 +1578,7 @@ mod tests {
             manifest[0]["payload"]["capabilities"]["camera-view"]["state"],
             "available"
         );
-        session.view_host("192.168.1.20");
+        session.configure_view_host("192.168.1.20");
 
         let outs = session.inbound(&grant("V1", WALL + 600_000), at(100));
         assert!(
@@ -1604,7 +1620,7 @@ mod tests {
             "http://192.168.1.20:8081/view"
         );
 
-        session.view_host("fe80::1");
+        session.configure_view_host("fe80::1");
         session.inbound(&grant("V2", WALL + 600_000), at(400));
         let acks = sent(&session.view_granted("V2", Ok(8081), at(450)));
         assert_eq!(
@@ -1616,7 +1632,7 @@ mod tests {
     #[test]
     fn a_view_grant_is_refused_when_it_cannot_be_served() {
         let mut session = welcomed();
-        session.view_host("192.168.1.20");
+        session.configure_view_host("192.168.1.20");
         let refused = |outs: &[Out]| sent(outs)[0]["payload"]["reason"].clone();
 
         // No stream node: refused at once, and the manifest already said so.
@@ -1651,12 +1667,37 @@ mod tests {
             "answered once"
         );
 
-        // With no address to put in the URL, there is nothing to hand the app.
+        // With no address to put in the URL, there is nothing to hand the app — and loopback,
+        // where the Brain runs on the robot's own machine, is no address for a phone.
         let mut session = welcomed();
         session.view_ready(true, at(20));
         assert_eq!(
             refused(&session.inbound(&grant("E", WALL + 600_000), at(100))),
             "no_lan_address"
+        );
+        let loopback = "127.0.0.1".parse().ok();
+        assert!(!session.link_from(loopback));
+        assert!(!session.link_from("::1".parse().ok()));
+        assert_eq!(
+            refused(&session.inbound(&grant("E2", WALL + 600_000), at(110))),
+            "no_lan_address"
+        );
+        // Configured, it is used whatever the link left from; otherwise the link's own address.
+        session.configure_view_host("192.168.1.20");
+        assert!(session.link_from(loopback));
+        session.inbound(&grant("E3", WALL + 600_000), at(120));
+        let acks = sent(&session.view_granted("E3", Ok(8081), at(130)));
+        assert_eq!(
+            acks[0]["payload"]["stream_url"],
+            "http://192.168.1.20:8081/view"
+        );
+        session.configure_view_host("");
+        assert!(session.link_from("10.0.0.7".parse().ok()));
+        session.inbound(&grant("E4", WALL + 600_000), at(140));
+        let acks = sent(&session.view_granted("E4", Ok(8081), at(150)));
+        assert_eq!(
+            acks[0]["payload"]["stream_url"],
+            "http://10.0.0.7:8081/view"
         );
 
         // Malformed tickets never get this far: the shared decoder refuses them.

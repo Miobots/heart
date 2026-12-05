@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # The live view's exit check without Gazebo (SIM.H7): the stream refuses without a ticket, serves
-# pictures with one, and closes the stream itself when the ticket expires.
+# pictures with one, and closes the stream itself when the ticket expires; a grant without the
+# gateway's key is refused; a re-grant extends an open stream; and a slow-loris flood of trickling
+# connections does not lock a ticket holder out.
 #
 #   source install/setup.bash
 #   ROS_DOMAIN_ID=41 src/mio_media/scripts/stream_proof.sh [out.jpg]
@@ -12,7 +14,11 @@ PORT=${PORT:-18081}
 OUT=${1:-$(mktemp --suffix=.jpg)}
 LOG=$(mktemp -d)
 URL="http://127.0.0.1:$PORT/view"
-TICKET=$(head -c 24 /dev/urandom | base64 | tr '+/' '-_')   # 32 base64url characters
+KEY_FILE="$LOG/grant.key"
+new_ticket() { head -c 24 /dev/urandom | base64 | tr '+/' '-_'; }   # 32 base64url characters
+TICKET=$(new_ticket)
+# As the launch files run the robot: its ROS graph stays on this machine (HEART_DECISIONS 54).
+export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 pids=()
 cleanup() { kill "${pids[@]}" 2>/dev/null || true; wait 2>/dev/null || true; }
 trap cleanup EXIT
@@ -24,7 +30,7 @@ ros2 run image_tools cam2image --ros-args -p burger_mode:=true -p frequency:=30.
   -r image:=/camera/image_raw >"$LOG/cam.log" 2>&1 &
 pids+=($!)
 ros2 run mio_media mjpeg_server --ros-args -p port:="$PORT" -p max_viewers:=1 \
-  -p max_fps:=10.0 >"$LOG/server.log" 2>&1 &
+  -p max_fps:=10.0 -p grant_key_file:="$KEY_FILE" >"$LOG/server.log" 2>&1 &
 pids+=($!)
 for _ in $(seq 30); do
   ros2 service list 2>/dev/null | grep -q '^/mio/view/grant$' && break
@@ -32,19 +38,33 @@ for _ in $(seq 30); do
 done
 sleep 2  # a few pictures, so the grant is not refused for a silent camera
 
-grant() {  # ticket, seconds to live
+[ "$(stat -c %a "$KEY_FILE")" = 600 ] || fail "the grant key is not 0600"
+ok "the grant key is written 0600"
+
+# Prints the service's answer whole. Callers match on the captured text: `grant | grep -q` let grep
+# exit at the first match and ros2 die of SIGPIPE, which pipefail counted as a failed check.
+grant() {  # ticket, seconds to live[, key]
   local at=$(( $(date +%s%3N) + $2 * 1000 ))
   ros2 service call /mio/view/grant mio_msgs/srv/GrantView \
-    "{ticket: '$1', app_id: 'stream-proof', expires_at_ms: $at}" 2>&1
+    "{secret: '${3-$(cat "$KEY_FILE")}', ticket: '$1', app_id: 'stream-proof', expires_at_ms: $at}" 2>&1 || true
 }
+answer=""
+granted() { answer=$(grant "$@"); [[ "$answer" == *accepted=True* ]]; }
 
 [ "$(status "$URL")" = 401 ] || fail "no ticket should be 401"; ok "no ticket: 401"
 [ "$(status "$URL?ticket=$TICKET")" = 401 ] || fail "an ungranted ticket should be 401"
 ok "ungranted ticket: 401"
-grant short 10 | grep -q 'accepted=False' || fail "a short ticket should be refused"
+granted short 10 && fail "a short ticket should be refused"
+[[ "$answer" == *invalid_ticket* ]] || fail "a short ticket: $answer"
 ok "a ticket under 32 characters is refused by the service"
+for key in "" "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"; do
+  granted "$TICKET" 10 "$key" && fail "a grant without the gateway's key was accepted"
+  [[ "$answer" == *unauthorized* ]] || fail "a grant without the key: $answer"
+done
+[ "$(status "$URL?ticket=$TICKET")" = 401 ] || fail "a ticket granted without the key streams"
+ok "ros2 service call without the key, or with a wrong one: refused (unauthorized), still 401"
 
-grant "$TICKET" 10 | grep -q 'accepted=True' || fail "the grant was refused"
+granted "$TICKET" 10 || fail "the grant was refused: $answer"
 ok "granted for 10 s"
 WRONG="${TICKET:0:31}x"; [ "$WRONG" = "$TICKET" ] && WRONG="${TICKET:0:31}y"
 [ "$(status "$URL?ticket=$WRONG")" = 401 ] || fail "a ticket one character off should be 401"
@@ -83,4 +103,62 @@ lasted=$(( $(date +%s) - started ))
 ok "the stream closed itself at expiry, after ${lasted} s"
 [ "$(status "$URL?ticket=$TICKET")" = 401 ] || fail "an expired ticket should be 401"
 ok "expired ticket: 401"
+
+# A re-grant of the same ticket moves the expiry of the stream already open on it.
+T2=$(new_ticket)
+granted "$T2" 6 || fail "the grant was refused: $answer"
+started=$(date +%s)
+curl -s --max-time 25 -o /dev/null "$URL?ticket=$T2" & viewer=$!
+sleep 1
+granted "$T2" 12 || fail "the re-grant was refused: $answer"
+wait "$viewer" || true
+lasted=$(( $(date +%s) - started ))
+[ "$lasted" -ge 9 ] && [ "$lasted" -lt 17 ] || fail "a re-granted stream lasted ${lasted} s, want ~12 (6 without the re-grant)"
+ok "a re-grant extended the open stream to ${lasted} s"
+
+# Slow loris: 24 sockets that never finish asking, each sending a byte every 1.5 s and redialled
+# when dropped. A ticket holder must still get pictures while they run.
+T3=$(new_ticket)
+granted "$T3" 60 || fail "the grant was refused: $answer"
+python3 -I - "$PORT" 24 1.5 14 <<'PY' &
+import socket, sys, time
+port, n, every, lasting = int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4])
+socks, end = [], time.time() + lasting
+while time.time() < end:
+    while len(socks) < n:
+        try:
+            s = socket.create_connection(('127.0.0.1', port), timeout=1)
+            s.sendall(b'G')
+            s.setblocking(False)
+            socks.append(s)
+        except OSError:
+            break
+    time.sleep(every)
+    alive = []
+    for s in socks:
+        try:
+            if s.recv(1) == b'':
+                raise OSError
+        except BlockingIOError:
+            try:
+                s.send(b'E')
+                alive.append(s)
+                continue
+            except OSError:
+                pass
+        except OSError:
+            pass
+        s.close()
+    socks = alive
+PY
+pids+=($!)
+sleep 4  # long enough that every socket has trickled past one 2 s receive timeout
+for round in 1 2 3; do
+  code=$(curl -s --max-time 2 -o "$LOG/loris.mjpeg" -w '%{http_code}' "$URL?ticket=$T3" || true)
+  frames=$(grep -ac 'Content-Type: image/jpeg' "$LOG/loris.mjpeg" || true)
+  [ "$code" = 200 ] && [ "$frames" -ge 5 ] ||
+    fail "under a slow-loris flood a ticket holder got $code with ${frames:-0} frames"
+  ok "under a 24-socket slow-loris flood, round $round: 200 and $frames frames in 2 s"
+  sleep 1
+done
 echo "PASS"

@@ -13,7 +13,11 @@
 //! The live view (SIM.H7): the gateway never touches a picture. It hands the ticket of a
 //! `view.grant` to the stream node (`mio_media`) over the `mio/view/grant` service, and tells the
 //! Brain where the stream is: `http://<view_host>:<port>/view`. `view_host` defaults to the address
-//! this robot reaches the Brain from, which is its LAN address when the Brain is on the LAN.
+//! this robot reaches the Brain from, which is its LAN address when the Brain is on the LAN; when
+//! that is loopback (the Brain on the robot's own machine) a phone could not use it, so grants are
+//! refused with `no_lan_address` until `view_host` is set. Each grant carries the key the stream
+//! node wrote to `view_grant_key_file`, read afresh so a restarted stream is picked up: the
+//! service is open to the whole ROS graph, the file only to this user (HEART_DECISIONS 54).
 
 use futures::{SinkExt, StreamExt};
 use mio_gateway::outbox::Outbox;
@@ -211,6 +215,11 @@ fn main() -> Result<(), RclrsError> {
         .default("".into())
         .read_only()?
         .get();
+    let view_key_file: Arc<str> = node
+        .declare_parameter("view_grant_key_file")
+        .default(state_path("mio_media/view_grant.key").into())
+        .read_only()?
+        .get();
     log_info!(
         &logger,
         "dialling {url} as {device_id}, with {} named place(s)",
@@ -222,6 +231,7 @@ fn main() -> Result<(), RclrsError> {
 
     // ---- the link half ------------------------------------------------------------------------
     let mut session = Session::new(&device_id, &token, places);
+    session.configure_view_host(&view_host);
     // The reminders this robot was holding when it stopped: it fires them with or without a Brain.
     let _ = SCHEDULE_FILE.set(PathBuf::from(&*schedule_file));
     match std::fs::read(&*schedule_file).map(|bytes| serde_json::from_slice(&bytes)) {
@@ -261,7 +271,6 @@ fn main() -> Result<(), RclrsError> {
             .expect("a runtime for the link")
             .block_on(link(
                 url,
-                view_host,
                 session,
                 outbox,
                 start,
@@ -423,7 +432,15 @@ fn main() -> Result<(), RclrsError> {
                 } => {
                     // Its own task: a stream that dies mid-call must not hold up the next goal.
                     // The session refuses the grant itself if no answer comes.
+                    let secret = match std::fs::read_to_string(&*view_key_file) {
+                        Ok(key) => key.trim().to_owned(),
+                        Err(e) => {
+                            log_error!(&say_logger, "no grant key at {view_key_file}: {e}");
+                            String::new() // the stream refuses it, and the app hears why
+                        }
+                    };
                     let request = GrantView_Request {
+                        secret,
                         ticket,
                         app_id: app_id.clone(),
                         expires_at_ms: expires_at as i64,
@@ -491,7 +508,6 @@ fn heard(session: &mut Session, event: FromRobot, now: Now) -> Vec<Out> {
 /// when the router rebooted does not come back in the same instant.
 async fn link(
     url: String,
-    view_host: Arc<str>,
     mut session: Session,
     mut outbox: Option<Outbox>,
     start: Instant,
@@ -522,10 +538,12 @@ async fn link(
                     tokio_tungstenite::MaybeTlsStream::Plain(tcp) => tcp.local_addr().ok(),
                     _ => None,
                 };
-                match (&*view_host, local) {
-                    ("", Some(addr)) => session.view_host(&addr.ip().to_string()),
-                    ("", None) => session.view_host(""),
-                    (host, _) => session.view_host(host),
+                if !session.link_from(local.map(|a| a.ip())) {
+                    log_warn!(
+                        &logger,
+                        "no address a phone can reach the live view on (the Brain is reached \
+                         over {local:?}): set view_host to the robot's LAN address"
+                    );
                 }
                 let why = talk(
                     socket,
