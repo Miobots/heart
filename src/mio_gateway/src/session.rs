@@ -235,7 +235,10 @@ fn robot_refusal(message: &str) -> &'static str {
         "no dock in this world" => "no_dock",
         "already patrolling" => "patrol_active",
         "docking first" => "docking",
+        m if m.starts_with("on the dock") => "docked",
+        m if m.starts_with("battery critical") => "battery_critical",
         "navigation not ready" => "navigation_unavailable",
+        m if m.starts_with("navigation_unavailable") => "navigation_unavailable",
         m if m.starts_with("no place called") => "unknown_region",
         m if m.contains("not ready") => "unavailable",
         _ => "refused",
@@ -295,7 +298,8 @@ pub struct Session {
     docking_ready: bool,     // mio_power is there to dock
     patrol_ready: bool,      // mio_patrol is there to walk a route
     dock_state: String,      // mio_power's last /mio/dock/state
-    battery_low: bool,       // mio_power says BATTERY_LOW
+    battery_low: bool,       // mio_power says BATTERY_LOW (or worse)
+    battery_critical: bool,  // mio_power says BATTERY_CRITICAL: it holds every goal
     charging: bool,
     battery_sent: Option<(Duration, bool)>, // when state.battery last crossed, charging then
     dock: Option<DockRun>,
@@ -335,6 +339,7 @@ impl Session {
             patrol_ready: false,
             dock_state: String::new(),
             battery_low: false,
+            battery_critical: false,
             charging: false,
             battery_sent: None,
             dock: None,
@@ -767,6 +772,9 @@ impl Session {
             answer["details"] = json!({ "code": code });
             return Some(answer);
         }
+        if self.battery_critical {
+            return Some(refusal("battery_critical"));
+        }
         let busy = matches!(
             self.dock_state.as_str(),
             "docking" | "backing_off" | "undocking"
@@ -811,6 +819,8 @@ impl Session {
             "patrol_unavailable"
         } else if !self.nav_ready {
             "navigation_unavailable"
+        } else if self.battery_critical {
+            "battery_critical"
         } else if let Some(why) = self.on_the_dock() {
             why
         } else if self.battery_low {
@@ -866,6 +876,9 @@ impl Session {
         }
         if !self.nav_ready {
             return Err(refusal("navigation_unavailable"));
+        }
+        if self.battery_critical {
+            return Err(refusal("battery_critical"));
         }
         if let Some(why) = self.on_the_dock() {
             return Err(refusal(why));
@@ -1102,17 +1115,31 @@ impl Session {
 
     /// mio_power's status on /diagnostics: OK, BATTERY_LOW, or DOCK_FAILED with its reason.
     pub fn docking_diag(&mut self, message: &str, last_failure: &str, now: Now) -> Vec<Out> {
-        if message != "DOCK_FAILED" {
-            let low = message == "BATTERY_LOW";
-            let became = low && !self.battery_low;
-            self.battery_low = low;
-            if !became {
-                return Vec::new();
+        if !matches!(message, "DOCK_FAILED" | "UNDOCK_FAILED") {
+            // The robot's own thresholds, each reported once per crossing; the Brain raises
+            // LOW_BATTERY from them. Under BATTERY_CRITICAL mio_power holds every goal.
+            let (was_low, was_critical) = (self.battery_low, self.battery_critical);
+            self.battery_critical = message == "BATTERY_CRITICAL";
+            self.battery_low = message == "BATTERY_LOW" || self.battery_critical;
+            let crossed = if self.battery_critical && !was_critical {
+                Some(("BATTERY_CRITICAL", "error"))
+            } else if self.battery_low && !was_low {
+                Some(("BATTERY_LOW", "warning"))
+            } else {
+                None
+            };
+            let mut out = Vec::new();
+            if let Some((code, severity)) = crossed {
+                let payload = json!({ "subsystem": "power", "code": code, "severity": severity });
+                out = self.event("diag.fault", None, payload, now);
             }
-            // The robot's own threshold, reported once per crossing; the Brain raises LOW_BATTERY.
-            let payload =
-                json!({ "subsystem": "power", "code": "BATTERY_LOW", "severity": "warning" });
-            return self.event("diag.fault", None, payload, now);
+            if self.battery_critical != was_critical {
+                out.extend(self.publish_manifest(now));
+            }
+            return out;
+        }
+        if message == "UNDOCK_FAILED" {
+            return Vec::new(); // the undock run ended on /mio/dock/state already
         }
         if self
             .dock
@@ -1206,7 +1233,7 @@ impl Session {
                 state["index"].as_u64().unwrap_or(1).saturating_sub(1) as usize
             }
             "done" if run.under_way => state["of"].as_u64().unwrap_or(0) as usize,
-            "stopped" | "preempted" if run.under_way => run.done,
+            "stopped" | "preempted" | "failed" if run.under_way => run.done,
             _ => return Vec::new(),
         };
         let missed = state["missed"].as_array().map_or(0, Vec::len);
@@ -1222,23 +1249,32 @@ impl Session {
         for payload in feedback {
             out.extend(self.event("patrol.feedback", Some(&corr_id), payload, now));
         }
-        let gave_up_for = if self.fault.is_some() {
-            "fault"
-        } else if self.battery_low
+        // mio_patrol's reason: asked, docking, fault, cancelled or navigation_unavailable. A dock
+        // or a cancel the battery caused is said as `low_battery`.
+        let reason = state["reason"].as_str().unwrap_or_default();
+        let for_battery = self.battery_low
             || self
                 .dock
                 .as_ref()
-                .is_some_and(|d| d.trigger == "low_battery")
-        {
-            "low_battery"
+                .is_some_and(|d| d.trigger == "low_battery");
+        let gave_up_for = match reason {
+            "fault" => "fault",
+            "docking" | "cancelled" | "" if for_battery => "low_battery",
+            "docking" | "cancelled" => reason,
+            _ if self.fault.is_some() => "fault",
+            _ => "docking",
+        };
+        let failed_for = if reason.is_empty() {
+            "navigation_unavailable"
         } else {
-            "docking"
+            reason
         };
         out.extend(match name {
             "done" if missed == 0 => self.end_patrol(true, None, now),
             "done" => self.end_patrol(false, Some("blocked"), now),
             "stopped" => self.end_patrol(false, Some("stopped"), now),
             "preempted" => self.end_patrol(false, Some(gave_up_for), now),
+            "failed" => self.end_patrol(false, Some(failed_for), now),
             _ => Vec::new(),
         });
         out
@@ -1272,6 +1308,12 @@ impl Session {
             .fault
             .as_ref()
             .map(|code| format!("the robot has a fault: {code}"));
+        let health = fault.clone();
+        // Nothing moves below the critical level, whoever asks (mio_power cancels every goal).
+        let fault = fault.or_else(|| {
+            self.battery_critical
+                .then(|| "the battery is critically low".to_string())
+        });
         let driving = match (&fault, self.nav_ready) {
             (Some(why), _) => unavailable(why.clone()),
             (None, false) => unavailable("navigation is not running".into()),
@@ -1298,7 +1340,7 @@ impl Session {
             },
             // The robot keeps its own copy of the next 72 h and fires it on its own clock.
             "reminders": json!({ "state": "available" }),
-            "robot-health": fault.map_or(json!({ "state": "available" }), unavailable),
+            "robot-health": health.map_or(json!({ "state": "available" }), unavailable),
         }});
         if !self.welcomed || manifest == self.manifest {
             return Vec::new();
@@ -2774,6 +2816,85 @@ mod tests {
         assert_eq!(
             events(
                 &session.docking_diag("BATTERY_LOW", "", at(3_100)),
+                "diag.fault"
+            )
+            .len(),
+            1
+        );
+    }
+
+    /// A session with patrol `pat-1` (kitchen, living room) taken and under way.
+    fn patrolling() -> Session {
+        let mut session = ready();
+        let start = json!({ "patrol_id": "pat-1", "waypoints": [{ "region": "kitchen" }, { "region": "living_room" }] });
+        session.inbound(&cmd("patrol.start", "P1", "p-1", start), at(100));
+        session.patrol_answered("P1", true, "running", at(110));
+        session.patrol_state(
+            r#"{"state":"running","index":1,"of":2,"place":"kitchen","missed":[]}"#,
+            at(120),
+        );
+        session
+    }
+
+    #[test]
+    fn a_patrol_ends_with_mio_patrols_own_reason() {
+        let reason = |raw: &str, prep: &dyn Fn(&mut Session)| {
+            let mut session = patrolling();
+            prep(&mut session);
+            let outs = session.patrol_state(raw, at(300));
+            events(&outs, "patrol.result")[0]["payload"]["reason"].clone()
+        };
+        let nothing = |_: &mut Session| {};
+        let failed = r#"{"state":"failed","reason":"navigation_unavailable","of":2,"missed":[]}"#;
+        assert_eq!(reason(failed, &nothing), "navigation_unavailable");
+        let fault = r#"{"state":"preempted","reason":"fault","of":2,"missed":[]}"#;
+        assert_eq!(reason(fault, &nothing), "fault");
+        let cancelled = r#"{"state":"preempted","reason":"cancelled","of":2,"missed":[]}"#;
+        assert_eq!(reason(cancelled, &nothing), "cancelled");
+        let critical = |s: &mut Session| {
+            s.docking_diag("BATTERY_CRITICAL", "", at(200));
+        };
+        assert_eq!(reason(cancelled, &critical), "low_battery");
+        let docking = r#"{"state":"preempted","reason":"docking","of":2,"missed":[]}"#;
+        assert_eq!(reason(docking, &nothing), "docking");
+    }
+
+    #[test]
+    fn mio_patrols_refusals_become_reasons() {
+        assert_eq!(robot_refusal("on the dock: undock first"), "docked");
+        assert_eq!(
+            robot_refusal("navigation_unavailable: Nav2 is not active"),
+            "navigation_unavailable"
+        );
+        assert_eq!(
+            robot_refusal("battery critical: not moving"),
+            "battery_critical"
+        );
+    }
+
+    #[test]
+    fn a_critical_battery_is_reported_and_holds_every_motion() {
+        let mut session = ready();
+        let outs = session.docking_diag("BATTERY_CRITICAL", "", at(100));
+        assert_eq!(
+            events(&outs, "diag.fault")[0]["payload"],
+            json!({ "subsystem": "power", "code": "BATTERY_CRITICAL", "severity": "error" })
+        );
+        let manifest = &events(&outs, "cap.manifest")[0]["payload"]["capabilities"];
+        assert_eq!(manifest["driving"]["state"], "unavailable");
+        assert_eq!(manifest["robot-health"]["state"], "available");
+        assert!(session
+            .docking_diag("BATTERY_CRITICAL", "", at(1_100))
+            .is_empty());
+        let outs = session.inbound(&goto("N1", "nav-1", "g1"), at(1_200));
+        assert_eq!(sent(&outs)[0]["payload"]["reason"], "battery_critical");
+        let outs = session.inbound(&cmd("dock.start", "D1", "dock-1", json!({})), at(1_300));
+        assert_eq!(sent(&outs)[0]["payload"]["reason"], "battery_critical");
+        // Charging clears it, and the next low crossing is reported again.
+        session.docking_diag("OK", "", at(2_000));
+        assert_eq!(
+            events(
+                &session.docking_diag("BATTERY_LOW", "", at(3_000)),
                 "diag.fault"
             )
             .len(),
