@@ -72,3 +72,17 @@ target_link_libraries(mio_voice PRIVATE mio_voice_core whisper sherpa_onnx Threa
 target_compile_options(mio_voice PRIVATE -Wall -Wextra)
 target_compile_definitions(mio_voice PRIVATE ${MIO_VOICE_CONFIG_DEFINITION})
 set_target_properties(mio_voice PROPERTIES BUILD_RPATH "${MIO_VOICE_HOME}/sherpa-onnx/lib")
+
+# The speaker as a ROS node (`mio_say`, the first slice of H4.4): built only when ROS is sourced, so
+# the standalone pipeline above still needs none. Speaks what mio_gateway publishes on /mio/say.
+find_package(rclcpp QUIET)
+find_package(std_msgs QUIET)
+if(rclcpp_FOUND AND std_msgs_FOUND)
+  add_executable(mio_say src/say_node.cpp src/engines.cpp)
+  target_link_libraries(mio_say PRIVATE mio_voice_core whisper sherpa_onnx Threads::Threads
+                        rclcpp::rclcpp ${std_msgs_TARGETS})
+  target_compile_options(mio_say PRIVATE -Wall -Wextra)
+  set_target_properties(mio_say PROPERTIES BUILD_RPATH "${MIO_VOICE_HOME}/sherpa-onnx/lib")
+else()
+  message(STATUS "ROS 2 not sourced: building without mio_say")
+endif()
