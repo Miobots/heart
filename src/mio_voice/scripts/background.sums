@@ -1,0 +1,68 @@
+# Checksums for scripts/fetch_background.sh, which refuses to build the set from anything else.
+#
+#   in   every downloaded file, by the hash its publisher lists: archive.org gives SHA-1 (and MD5),
+#        not SHA-256 (archive.org/metadata/<item>); Hugging Face gives SHA-256 (X-Linked-ETag).
+#   out  the seven WAVs the false-wake numbers were measured on (VOICE_EVAL 4a, 4b), SHA-256. A
+#        different ffmpeg may decode or resample differently; the script then warns, not fails.
+#
+# kind  algorithm  hash  file
+in  sha1   bf3a6c3e953d11352b21c80dc09a89ceedbf65ca  VOA_Global_English_20200607_160000.mp3
+in  sha1   6ebf8531c950ed7d22dad8a2622c650e210b3e16  adventuresherlockholmes_01_doyle_64kb.mp3
+in  sha1   1d8d630481460c6844d0821f040b9aa7de804e83  prideandprejudice_01_austen_64kb.mp3
+in  sha1   a5f6ebcf2255baca3cd51e8cf81ec05a1d74c87d  prideandprejudice_02_austen_64kb.mp3
+in  sha1   671efa885c9642e0e8b906637a11640cff9106bb  prideandprejudice_03_austen_64kb.mp3
+in  sha1   fb4c630ee47de0b6fee8fe33df3f0a047b4f3cc6  prideandprejudice_04_austen_64kb.mp3
+in  sha1   ba512ceb0a58bd703945e63089cf0e97b2842458  prideandprejudice_05_austen_64kb.mp3
+in  sha1   1030ea9da1a8958e9dd5611452582f8527e4f7c3  prideandprejudice_06_austen_64kb.mp3
+in  sha1   e2b3ff7b139893e29436cb9cabb4e6b09673f226  dosakhiyan_01_premchand_64kb.mp3
+in  sha1   50d3d7f7970fd7aaba98d5857a8805fb33cf8955  dosakhiyan_02_premchand_64kb.mp3
+in  sha1   4f82ea2d3474fa530d659615490d8fd962e08d8a  dosakhiyan_03_premchand_64kb.mp3
+in  sha1   62d0cf7c15c0c9716fb2651807f8960560f19587  dosakhiyan_04_premchand_64kb.mp3
+in  sha1   04f49119a60086d9044cb71d2b9e432612d0c930  dosakhiyan_05_premchand_64kb.mp3
+in  sha1   9223d0eb991b1e1654ce4b2311d0ffb3816bec13  dosakhiyan_06_premchand_64kb.mp3
+in  sha1   88aee5d663c4eb0b046f4fbd299bb874cf2d2768  dosakhiyan_07_premchand_64kb.mp3
+in  sha1   0b5ee5bd67eb22c33126e3e622c8efe13a879401  aahkochaahyea_ghalib_64kb.mp3
+in  sha1   1afce6064160f24bc81754c4a7e0feed953eedda  aashiq_ghalib_64kb.mp3
+in  sha1   5bea2da4b1f7cbf1e7df74991a7a19f8ccd3c128  aeinakyun_ghalib_64kb.mp3
+in  sha1   34d79fbeb5343d8ee155a9e6d8a7532eb2bda014  baghtujhbin_ghalib_64kb.mp3
+in  sha1   366996a951f0a90a7849f23ebfb02a649e4c41b6  bisateijz_ghalib_64kb.mp3
+in  sha1   5cba130b761b4977786d4d109cdc813835207450  chahiyeachon_ghalib_64kb.mp3
+in  sha1   af056a6ec11899f30afd8106869c7b877425dba0  damanedil_ghalib_64kb.mp3
+in  sha1   bbf205b58364ea4f7fef26327ff0149f072a7244  dardsay_ghalib_64kb.mp3
+in  sha1   c86e37f23736fc149b2048aee1661c8bd7688a14  deherman_ghalib_64kb.mp3
+in  sha1   f94f67a1d18edb882f3146f4557faf2f9f9ea08a  dilhinaheen_ghalib_64kb.mp3
+in  sha1   ed02c68531a618500e15bf8b8d33a47c981822be  dyayaronnay_ghalib_64kb.mp3
+in  sha1   001a8fd00b245d7f86c7472585a17a411705c1d7  garkhamshi_ghalib_64kb.mp3
+in  sha1   94f5f8ba7ee48a0d6d866501b9539f9836e73220  ghuncha_ghalib_64kb.mp3
+in  sha1   9335e6320de0eced724ef9da7414d1501fb5360b  ishiqsay_ghalib_64kb.mp3
+in  sha1   423056a9dbb276219c888bce7ff36f984997a725  jabbataqreeb_ghalib_64kb.mp3
+in  sha1   ef0e28e7bfa2ebc695046ad6079ade281298847f  jabtakdahan_ghalib_64kb.mp3
+in  sha1   c62c167b30586bf2fd229756ff8a5b56fbe44f07  jehantera_ghalib_64kb.mp3
+in  sha1   5c6f5792d372908bed7025c8c903be9f9f6c04bc  kabhinaki_ghalib_64kb.mp3
+in  sha1   691740476c3d40bf21f18d80e14da565ebf68d7f  karkhanaysay_ghalib_64kb.mp3
+in  sha1   55b2393f927fcbf01aeb38f857fb25a24de470cc  kehtayho_ghalib_64kb.mp3
+in  sha1   2961189241acb8dddd9c961caee401200a4a9fe8  kohkay_ghalib_64kb.mp3
+in  sha1   dd4c8877fdcb66f1b3729d2341a1bf76a198f32c  kyatanghum_ghalib_64kb.mp3
+in  sha1   e7be4ea1eaf82a70e9e7a0271fcca92ef1448e4f  masjidkay_ghalib_64kb.mp3
+in  sha1   ac6ede5cacf41c640959c5686ef0d849c51afc0d  mudathuihey_ghalib_64kb.mp3
+in  sha1   3159a3fed979ef8b4dac224533d04bf2efbee0e7  nagulenghma_ghalib_64kb.mp3
+in  sha1   05e691c418531b2c9c4011a834e64ad4de33432c  naqshfryadi_ghalib_64kb.mp3
+in  sha1   6064617dcd5876eeb69d9583045d07c0336b90c0  paonmay_ghalib_64kb.mp3
+in  sha1   09b8ba884ec9ac683272ab41db72853ee08378b2  phermujhay_ghalib_64kb.mp3
+in  sha1   4e61a8ac2a4d540bc7e73b77ec3893269267214b  phirkuchisdil_ghalib_64kb.mp3
+in  sha1   bf8ce7a7fb490bd76a1eface1803a6e8a424c51d  safayhayrate_ghalib_64kb.mp3
+in  sha1   300c131ca5f2ee3fe5e218ec72491ae755af5e6a  sergushtagi_ghalib_64kb.mp3
+in  sha1   39a8757c59261f822207101687675e6b500af387  shokherrang_ghalib_64kb.mp3
+in  sha1   ceaa752431e72d0cd138a5d47d48f64ef6cf529f  warsta_ghalib_64kb.mp3
+in  sha1   f158d4322f5d34434f747466287f8751ff5bc889  washat_ghalib_64kb.mp3
+in  sha1   49ea4935d89849269e3db29e54268e65b0088bbf  woakaykhab_ghalib_64kb.mp3
+in  sha1   333796deeba785f7a31125fc1312cd7017fa1b6b  Ballade%20no.%201%20-%20Op.%2023.mp3
+in  sha1   76bc7feffb34b4ab68154abfad74de16b3abda88  Ballade%20no.%202%20-%20Op.%2038.mp3
+in  sha256 618840ad5fb21a59cc179ec535ddbc8e756e2fb40624689c6d59c93e019cd745  test.tar.gz
+out sha256 8bb3ed2c37124cf2fdb8ba8a2939498674e87b26a3425c391e4136f01ab878bd  en_news.wav
+out sha256 d8bf21c0bc9c1b16ddb52663a40f9097e571fd4bfcd19dec7e5bf9cdf5c1e02d  en_drama.wav
+out sha256 1b6dd2daad4c236ba8934be52c3ffda5e559e2d2b0192be2a7fb6369c417d91e  en_book.wav
+out sha256 951505be387cc3092fc3edf38ab48e493b6a677f39348e9026cbed81ae42bdd7  ur_poetry.wav
+out sha256 3f242cae41c847969e5c2a46c1e440a5c1b8bcfc3e994295c3fadbe86e0ecd3d  ur_read.wav
+out sha256 85135c610c0174f9353902a747e0340f955b6a96e9a41653758ce8a22b71ba82  hi_book.wav
+out sha256 5dad45a7f8c82c8b864c7ab9e0af53c47cfced791e6e972d02ca801ece1e0b9e  music.wav
