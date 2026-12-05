@@ -143,6 +143,7 @@ def main():
             self.max_bytes = p('max_bytes', 256 * 1024 * 1024)
             self.quality = p('jpeg_quality', 85)
             self.radius = p('region_radius_m', 3.0)
+            self.look_ahead = p('look_ahead_m', 1.5)
             self.every_s = p('look_every_s', 0.5)
             self.keyframer = Keyframer(min_interval_s=p('min_interval_s', 2.0),
                                        max_interval_s=p('max_interval_s', 30.0),
@@ -190,7 +191,10 @@ def main():
                 self.get_logger().warn(f'picture cap reached: dropped {dropped}, its announcement stays')
             shot = {'capture_id': capture_id, 'pose': [round(v, 3) for v in pose],
                     't_wall_ms': shutter_ms, 'image': image_info}
-            region = nearest_region(self.regions, pose[0], pose[1], self.radius)
+            # The room of what the camera looks at, not of the wheels: from a doorway the robot sees
+            # into the next room. ponytail: a fixed look-ahead; the depth of what is seen when known.
+            ahead = (pose[0] + self.look_ahead * math.cos(pose[2]), pose[1] + self.look_ahead * math.sin(pose[2]))
+            region = nearest_region(self.regions, ahead[0], ahead[1], self.radius)
             if region:
                 shot['region_id'] = region
             self.out.publish(String(data=json.dumps(shot)))
