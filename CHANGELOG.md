@@ -37,11 +37,12 @@ tries until someone asks again. `/mio/dock` and `/mio/undock` (`std_srvs/Trigger
 the command line; `/mio/dock/state` (latched `std_msgs/String`) says idle / docking / backing_off /
 docked / undocking / failed.
 
-**Low battery (SIM.H9).** Under `low_battery` (20 %, a parameter — HEART_DECISIONS 26 has 15 %
-force-dock and 25 % warn; reconcile there), not charging, `mio_power` **cancels** every Nav2 goal
-(cancel, not finish: a goal can be long, and the threshold is the margin to reach the dock), says
-"Excuse me, I need to charge." and docks. Once per discharge: it re-arms above 30 % or on charging.
-`/diagnostics` says `BATTERY_LOW` (WARN) meanwhile. It never fights the safety supervisor: no
+**Low battery (SIM.H9).** The thresholds are HEART_DECISIONS 26's, as parameters (the decision
+wins over SIM_PLAN's 20 %): under `warn_battery` (25 %), not charging, `/diagnostics` says
+`BATTERY_LOW` (WARN) and nothing else changes; under `low_battery` (15 %) `mio_power` **cancels**
+every Nav2 goal (cancel, not finish: a goal can be long, and the threshold is the margin to reach the
+dock), says "Excuse me, I need to charge." and docks. Once per discharge: it re-arms above 30 % or on
+charging. It never fights the safety supervisor: no
 docking starts while the supervisor reports a fault, one in progress is cancelled, and a
 low-battery return waits for the fault to clear.
 
@@ -63,8 +64,11 @@ real-time factor read 0.38 at the start):
   truth). The kitchen one was at the edge of the 8 cm contacts — known-pose docking is AMCL-limited.
   Earlier runs: 0.04–0.06 m, and one first approach stopped short and was saved by the server's
   retries (before the pad was widened).
-- low battery mid-patrol (23 %, drain raised to 0.25 %/s): at 19.86 % it said "Excuse me, I need to
-  charge.", the patrol ended "preempted", and it was docked and charging 20 s after the line.
+- low battery mid-patrol, re-run alone after the thresholds became decision 26's (`CHECKS=low`; 27 %,
+  drain raised to 0.25 %/s, real-time factor 0.55): `BATTERY_LOW` on `/diagnostics` at 24.99 % with
+  nothing said and the patrol still running; at 14.96 % "Excuse me, I need to charge.", the patrol
+  ended "preempted", and it was docked and charging 142 s after the line (from beyond the dining
+  room, at about half real time). With the earlier 20 % threshold: docked 20 s after the line.
 - a box dropped between the staging pose and the dock: six server retries over two `dock_robot`
   calls (the back-off re-approach between them), then the give-up line on `/mio/say` and
   `DOCK_FAILED` on `/diagnostics`, 132 s after the request.

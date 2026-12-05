@@ -6,6 +6,7 @@
 # (HANDOFF.md, "The small house").
 #
 #   src/mio_docking/scripts/sim_checks.sh [output dir]
+#   CHECKS="low" src/mio_docking/scripts/sim_checks.sh    # only some: patrol stop dock low blocked
 #
 # Every check prints PASS or FAIL; exits non-zero on any FAIL. Logs stay in the output dir.
 # It needs a quiet machine: with Gazebo below real time the supervisor (rightly) calls a late IMU
@@ -29,6 +30,7 @@ failed=0
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; failed=1; }
 step() { echo; echo "== $(date +%T) $*"; }
+want() { [[ " ${CHECKS:-patrol stop dock low blocked} " == *" $1 "* ]]; }
 wait_for() { local t=$1; shift; for ((i = 0; i < t; i++)); do "$@" && return 0; sleep 1; done; return 1; }
 
 pids=()
@@ -92,6 +94,7 @@ start bash -c "ros2 topic echo --csv /mio_sim/ground_truth geometry_msgs/msg/Pos
 start bash -c "ros2 topic echo /diagnostics diagnostic_msgs/msg/DiagnosticArray | grep --line-buffered -A2 'name: mio_docking'" >"$OUT/diagnostics.log" 2>&1
 sleep 5
 
+if want patrol; then
 step "patrol a 3-place route; the battery drains while it drives"
 p0=$(pct); t0=$SECONDS
 started=$(call /mio/patrol/start); echo "      battery $p0 %; /mio/patrol/start → $started"
@@ -103,6 +106,9 @@ p1=$(pct)
 python3 -c "import sys; sys.exit(0 if $p1 < $p0 else 1)" && pass "battery drained while driving: $p0 % → $p1 % in $((SECONDS - t0)) s" \
   || fail "battery did not drain: $p0 % → $p1 %"
 
+fi
+
+if want stop; then
 step "patrol stops on request"
 echo "      /mio/patrol/start → $(call /mio/patrol/start)"
 wait_for 20 patrol_is running && sleep 8
@@ -114,6 +120,9 @@ if wait_for 10 patrol_is stopped; then
     || fail "patrol says stopped but the robot moved $moved m in 3 s"
 else fail "patrol did not stop: $(patrol_state)"; fi
 
+fi
+
+if want dock; then
 step "dock from three start poses; charging is current on /battery_state"
 for start_place in "living room" "kitchen" "bedroom"; do
   goto "$start_place" || echo "      (could not reach $start_place; docking from where it stopped)"
@@ -128,12 +137,21 @@ for start_place in "living room" "kitchen" "bedroom"; do
   undock || fail "undock from $start_place"
 done
 
-step "low battery in the middle of a patrol: it says so and docks"
-ros2 param set /sim_battery level 23.0 >/dev/null
-ros2 param set /sim_battery drain_per_second 0.25 >/dev/null   # ~12 s to cross 20 %
+fi
+
+if want low; then
+step "low battery in the middle of a patrol: WARN at 25 %, then at 15 % it says so and docks (HEART_DECISIONS 26)"
+ros2 param set /sim_battery level 27.0 >/dev/null
+ros2 param set /sim_battery drain_per_second 0.25 >/dev/null   # ~8 s to 25 %, ~48 s to 15 %
 said_before=$(wc -l <"$OUT/say.log")
 echo "      battery $(pct) %; /mio/patrol/start → $(call /mio/patrol/start)"
-wait_for 60 bash -c "tail -n +$((said_before + 1)) '$OUT/say.log' | grep -q 'need to charge'" \
+if wait_for 30 bash -c "tail -n 3 '$OUT/diagnostics.log' | grep -q BATTERY_LOW"; then
+  at=$(pct)
+  [ "$(tail -n +$((said_before + 1)) "$OUT/say.log" | wc -l)" = 0 ] && patrol_is running \
+    && pass "/diagnostics: mio_docking WARN BATTERY_LOW at $at %, nothing said, still patrolling" \
+    || fail "BATTERY_LOW at $at %, but it already spoke or stopped patrolling: $(patrol_state)"
+else fail "no BATTERY_LOW on /diagnostics"; fi
+wait_for 90 bash -c "tail -n +$((said_before + 1)) '$OUT/say.log' | grep -q 'need to charge'" \
   && pass "said: \"$(tail -n +$((said_before + 1)) "$OUT/say.log" | grep -m1 'need to charge')\" at $(pct) %" \
   || fail "the low-battery line was never said"
 wait_for 10 patrol_is preempted && pass "patrol pre-empted: $(patrol_state)" || fail "patrol not pre-empted: $(patrol_state)"
@@ -145,6 +163,9 @@ else fail "did not dock on low battery: $(dock_state)"; fi
 ros2 param set /sim_battery level 80.0 >/dev/null
 undock || fail "undock after the low-battery return"
 
+fi
+
+if want blocked; then
 step "a blocked dock: the ladder runs out and it gives up aloud"
 goto "gym" || true
 timeout 20 ros2 run ros_gz_sim create -name dock_block -x -1.85 -y 0.95 -z 0.25 \
@@ -160,6 +181,7 @@ wait_for 10 bash -c "tail -n 3 '$OUT/diagnostics.log' | grep -q DOCK_FAILED" \
 last=$(awk '/mio_power.*docking \(asked\)/ {n = NR} END {print n}' "$OUT/nav.log")
 echo "      the ladder: $(tail -n +"$last" "$OUT/nav.log" | grep -c 'Docking failed, will retry') server retries, $(tail -n +"$last" "$OUT/nav.log" | grep -c 'docking failed after') dock_robot calls failed, then the give-up"
 
+fi
 echo
 [ $failed = 0 ] && echo "S4: ALL CHECKS PASSED — output in $OUT" || echo "S4: SOME CHECKS FAILED — output in $OUT"
 exit $failed
