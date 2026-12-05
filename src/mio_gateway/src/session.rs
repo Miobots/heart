@@ -238,19 +238,21 @@ impl Session {
     /// Call about once a second, connected or not: the robot's own clock announces what is due,
     /// whether or not anyone is listening (UC-9). Each announcement is a `sched.fired` event,
     /// stamped now and kept on disk until the Brain confirms it.
+    /// A moment leaves the schedule once handled — said, skipped as late, or already in `fired` —
+    /// so forgetting it from `fired` after FIRED_KEEP_MS can never bring it round again.
     pub fn clock(&mut self, now: Now) -> Vec<Out> {
-        let due: Vec<Occurrence> = self
-            .schedule
-            .iter()
-            .filter(|o| o.due_ms <= now.wall_ms && !self.fired.contains_key(&o.id))
-            .cloned()
-            .collect();
+        let (due, later): (Vec<Occurrence>, Vec<Occurrence>) = std::mem::take(&mut self.schedule)
+            .into_iter()
+            .partition(|o| o.due_ms <= now.wall_ms);
+        self.schedule = later;
         if due.is_empty() {
             return Vec::new();
         }
         let mut out = Vec::new();
         for o in due {
-            self.fired.insert(o.id.clone(), o.due_ms);
+            if self.fired.insert(o.id.clone(), o.due_ms).is_some() {
+                continue; // a window sent again: announced already
+            }
             if now.wall_ms - o.due_ms > LATE_GRACE_MS {
                 continue;
             }
@@ -548,11 +550,11 @@ impl Session {
                     return out;
                 }
             },
-            // On the list and addressed to a Heart, but not on this robot yet. An ACK that says no
-            // is answered at once; an error would leave the Brain waiting out its timeout.
-            // Said by the robot's own speaker, if one is listening; otherwise refused at once.
+            // Said by the robot's own speaker, if one is listening; otherwise refused at once — an
+            // ACK that says no, since an error would leave the Brain waiting out its timeout.
             ("voice.speak", _) => match payload["text"].as_str().map(str::trim) {
-                Some(text) if self.voice_ready && !text.is_empty() => {
+                None | Some("") => refusal("invalid_speak_payload"),
+                Some(text) if self.voice_ready => {
                     let say = Out::Robot(Robot::Say { text: text.into() });
                     let done = json!({ "accepted": true, "exec_status": "completed" });
                     let mut out = self.answer(&key, &topic, &corr_id, done, now);
@@ -684,13 +686,13 @@ impl Session {
         out
     }
 
-    /// Nav2 came up, or went away.
     /// A speaker started or stopped listening on /mio/say.
     pub fn voice_ready(&mut self, ready: bool, now: Now) -> Vec<Out> {
         self.voice_ready = ready;
         self.publish_manifest(now)
     }
 
+    /// Nav2 came up, or went away.
     pub fn nav_ready(&mut self, ready: bool, now: Now) -> Vec<Out> {
         self.nav_ready = ready;
         self.publish_manifest(now)
@@ -1561,7 +1563,12 @@ mod tests {
         };
         // The Brain has not heard of the firing yet, so its next window still holds it.
         session.inbound(&cmd("sched.window", "W2", "w-2", w.clone()), at(5_100));
-        assert!(session.clock(at(5_200)).is_empty());
+        let again = session.clock(at(5_200));
+        assert!(says(&again).is_empty() && stored(&again).is_empty());
+        assert!(
+            session.clock(at(5_300)).is_empty(),
+            "and dropped from the schedule"
+        );
 
         let mut restarted = Session::new("heart-test", "token", regions());
         restarted.restore_schedule(&saved);
@@ -1569,6 +1576,24 @@ mod tests {
             restarted.clock(at(5_300)).is_empty(),
             "a restart does not repeat it"
         );
+    }
+
+    #[test]
+    fn a_moment_forgotten_after_four_days_never_comes_round_again() {
+        // Off, or the wall clock jumped, for longer than FIRED_KEEP_MS, and no Brain to send a
+        // new window: forgetting oc-1 from `fired` must not make it due again.
+        let mut session = welcomed();
+        let w = window(&[("oc-1", 5_000), ("oc-2", 5_000 + FIRED_KEEP_MS + 1)]);
+        session.inbound(&cmd("sched.window", "W1", "w-1", w), at(100));
+        assert_eq!(says(&session.clock(at(5_000))).len(), 1);
+        let later = 5_000 + FIRED_KEEP_MS + 1;
+        assert_eq!(says(&session.clock(at(later))).len(), 1, "oc-2 only");
+        for second in 1..=3 {
+            assert!(
+                session.clock(at(later + second * 1_000)).is_empty(),
+                "nothing said and the schedule not written again"
+            );
+        }
     }
 
     #[test]
@@ -1609,6 +1634,15 @@ mod tests {
         assert!(says(&outs).is_empty());
 
         let manifest = sent(&session.voice_ready(true, at(200)));
+        let blank = cmd(
+            "voice.speak",
+            "S0",
+            "S0",
+            json!({ "text": "  ", "lang": "ur" }),
+        );
+        let outs = session.inbound(&blank, at(250));
+        assert_eq!(sent(&outs)[0]["payload"]["reason"], "invalid_speak_payload");
+        assert!(says(&outs).is_empty());
         assert_eq!(
             manifest[0]["payload"]["capabilities"]["local-voice"]["state"],
             "degraded"

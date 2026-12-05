@@ -116,7 +116,9 @@ fn save_schedule(state: &serde_json::Value) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, state.to_string())?;
+    let mut file = std::fs::File::create(&tmp)?;
+    std::io::Write::write_all(&mut file, state.to_string().as_bytes())?;
+    file.sync_all()?; // on the card before the rename, or power loss can leave an empty file
     std::fs::rename(tmp, path)
 }
 
@@ -540,9 +542,10 @@ where
                 Some(Ok(_)) => continue,
                 Some(Err(e)) => return format!("socket error: {e}"),
             },
+            // The clock first: a reminder due in the second the link dies is still said.
             _ = every_second.tick() => {
-                let mut outs = session.tick(now(start));
-                outs.extend(session.clock(now(start)));
+                let mut outs = session.clock(now(start));
+                outs.extend(session.tick(now(start)));
                 outs
             }
             Some(event) = from_robot.recv() => heard(session, event, now(start)),
@@ -551,24 +554,30 @@ where
             welcomed = true;
             log_info!(logger, "the Brain let us in");
         }
+        // Everything off the wire first: on disk before it is on the wire, and nothing lost to a
+        // Close or a failed send that comes earlier in the list.
+        let mut wire = Vec::new();
         for out in outs {
+            match out {
+                Out::Send(_) | Out::Close(_) => wire.push(out),
+                Out::Robot(command) => {
+                    let _ = to_robot.send(command);
+                }
+                out => keep(outbox, &out, logger),
+            }
+        }
+        for out in wire {
             match out {
                 Out::Send(envelope) => {
                     if let Err(e) = write.send(Message::Text(envelope.to_string().into())).await {
                         return format!("could not send: {e}");
                     }
                 }
-                Out::Robot(command) => {
-                    let _ = to_robot.send(command);
-                }
                 Out::Close(why) => {
                     let _ = write.close().await;
                     return why;
                 }
-                // Before the Send of the same event: on disk before it is on the wire.
-                out @ (Out::Store(_) | Out::Forget { .. } | Out::Schedule(_)) => {
-                    keep(outbox, &out, logger)
-                }
+                _ => unreachable!(),
             }
         }
     }

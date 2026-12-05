@@ -32,6 +32,15 @@ not listen yet", while a speaker is up, `unavailable` otherwise. Run in Gazebo: 
 → heard in Urdu ("سلام", 103 ms to synthesise), then English; a one-minute reminder spoken 0.8 s after
 it was due and recorded once by the Brain.
 
+**Fixed after review.** (1) A reminder due in the same second the link was declared dead was marked
+fired but never said nor stored: `talk()` dropped every output after `Close`, and after a failed send.
+It now runs `clock()` before `tick()` and handles every output that is not for the wire (disk, robot)
+before it sends anything or closes. (2) An occurrence stayed in the schedule after it was handled, so
+once `fired` forgot it (4 days) it came due again and the schedule file was rewritten every second;
+`clock()` now drops each moment from the schedule once handled. (3) A `voice.speak` with empty text
+is refused as `invalid_speak_payload` (as the Fake Heart does), not `local_voice_unavailable`. (4)
+`schedule_file` is fsynced before the rename. `cargo test`: 30 + 3 conformance.
+
 ## 2026-11-23 — H3.3: the outbox, proven in Gazebo across an outage
 
 `src/mio_gateway/scripts/outbox_proof.sh` runs the whole thing headless and checks it: Gazebo, Nav2,
