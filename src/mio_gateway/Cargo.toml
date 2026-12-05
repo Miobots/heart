@@ -7,7 +7,7 @@ edition = "2021"
 # anywhere — which is what CI does, against the vectors in miobots-protocol. The binary is the ROS
 # node and is behind `ros`; `./build.sh` turns that on.
 [features]
-ros = ["dep:rclrs", "dep:ros-env", "dep:futures", "dep:tokio", "dep:tokio-tungstenite"]
+ros = ["dep:rclrs", "dep:ros-env", "dep:futures", "dep:tokio", "dep:tokio-tungstenite", "dep:tokio-rustls", "dep:webpki-roots"]
 
 [[bin]]
 name = "mio_gateway"
@@ -19,5 +19,8 @@ ulid = "1"
 rclrs = { version = "=0.8.0", optional = true }
 ros-env = { version = "=0.3.0", optional = true }
 futures = { version = "0.3", optional = true }
-tokio = { version = "1", optional = true, features = ["rt", "net", "time", "sync", "macros", "io-util"] }
-tokio-tungstenite = { version = "0.30", optional = true }
+tokio = { version = "1", optional = true, features = ["rt", "net", "time", "sync", "macros", "io-util", "fs"] }
+# wss:// for the link and https:// for the bulk channel: rustls on ring, Mozilla's roots.
+tokio-tungstenite = { version = "0.30", optional = true, features = ["rustls-tls-webpki-roots"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12", "logging"] }
+webpki-roots = { version = "1", optional = true }

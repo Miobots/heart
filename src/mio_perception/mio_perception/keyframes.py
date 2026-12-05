@@ -9,6 +9,11 @@ The pictures folder has a byte cap: when it is reached the oldest picture is del
 announcement still reaches the Brain, so the robot forgets what a thing looked like before it
 forgets where it was.
 
+An announcement published while the gateway is down is lost (`/mio/capture` is a plain topic). Its
+picture is not: the gateway uploads every picture it finds, the Brain answers `404` for one it was
+never told about, and after `UPLOAD_404_GIVE_UP` of those the gateway deletes it. So a lost
+announcement costs one picture and a few small PUTs, bounded, never a growing folder.
+
 Advisory only (HEART_DECISIONS 18): this publishes captures, never a velocity.
 """
 
@@ -89,9 +94,43 @@ class Keyframer:
         return True
 
 
+def look_point(grid, x, y, yaw, distance):
+    """Where the camera's line of sight ends: `distance` metres ahead, or just short of the first wall.
+
+    `grid` is the map as (cells, resolution, origin_x, origin_y), `cells` a row-major array of
+    occupancy (-1 unknown, 0..100). Marching stops at an occupied or unknown cell or the map's edge,
+    so from a doorway the camera names the room it sees, never the one behind the wall it faces.
+    Without a map, the robot's own position: a wrong room is worse than its own.
+    ponytail: the static map, not /scan; a person or a chair in the way is not seen as a wall.
+    """
+    if grid is None:
+        return x, y
+    cells, resolution, ox, oy = grid
+    step = resolution / 2
+    last = (x, y)
+    for i in range(1, int(distance / step) + 1):
+        px, py = x + i * step * math.cos(yaw), y + i * step * math.sin(yaw)
+        col, row = int((px - ox) / resolution), int((py - oy) / resolution)
+        if not (0 <= row < cells.shape[0] and 0 <= col < cells.shape[1]) or not 0 <= cells[row, col] < 50:
+            break
+        last = (px, py)
+    return last
+
+
+def clean_parts(folder):
+    """Deletes half-written pictures a crash left behind. Returns how many."""
+    parts = list(Path(folder).glob('*.part'))
+    for part in parts:
+        part.unlink(missing_ok=True)
+    return len(parts)
+
+
 def keep_under(folder, max_bytes):
-    """Deletes the oldest pictures until the folder is under `max_bytes`. Returns what it deleted."""
-    pictures = sorted(Path(folder).glob('*.jpg'), key=lambda p: p.stat().st_mtime)
+    """Deletes the oldest pictures until the folder is under `max_bytes`. Returns what it deleted.
+
+    Oldest by name: a capture id is a ULID, so it sorts by shutter time whatever the file times say.
+    """
+    pictures = sorted(Path(folder).glob('*.jpg'), key=lambda p: p.stem)
     total = sum(p.stat().st_size for p in pictures)
     dropped = []
     while pictures and total > max_bytes:
@@ -132,6 +171,8 @@ def main():
     from rclpy.time import Time
     from sensor_msgs.msg import Image
     from std_msgs.msg import String
+    from nav_msgs.msg import OccupancyGrid
+    from rclpy.qos import DurabilityPolicy, QoSProfile
     from tf2_ros import Buffer, TransformListener
 
     class Keyframes(Node):
@@ -156,12 +197,23 @@ def main():
                     self.regions = json.loads(Path(regions_file).read_text())
                 except (OSError, ValueError) as e:
                     self.get_logger().error(f'no named places: could not read {regions_file}: {e}')
+            removed = clean_parts(self.folder) if Path(self.folder).is_dir() else 0
+            if removed:
+                self.get_logger().info(f'removed {removed} half-written picture(s) from before a crash')
+            self.map = None
+            latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+            self.create_subscription(OccupancyGrid, 'map', self.got_map, latched)
             self.tf = Buffer()
             self.listener = TransformListener(self.tf, self)
             self.looked = 0.0
             self.out = self.create_publisher(String, 'mio/capture', 10)
             self.create_subscription(Image, 'camera/image_raw', self.frame, qos_profile_sensor_data)
             self.get_logger().info(f'keeping keyframes in {self.folder} (cap {self.max_bytes} bytes)')
+
+        def got_map(self, msg):
+            info = msg.info
+            cells = np.asarray(msg.data, dtype=np.int8).reshape(info.height, info.width)
+            self.map = (cells, info.resolution, info.origin.position.x, info.origin.position.y)
 
         def pose(self):
             try:
@@ -192,8 +244,8 @@ def main():
             shot = {'capture_id': capture_id, 'pose': [round(v, 3) for v in pose],
                     't_wall_ms': shutter_ms, 'image': image_info}
             # The room of what the camera looks at, not of the wheels: from a doorway the robot sees
-            # into the next room. ponytail: a fixed look-ahead; the depth of what is seen when known.
-            ahead = (pose[0] + self.look_ahead * math.cos(pose[2]), pose[1] + self.look_ahead * math.sin(pose[2]))
+            # into the next room, but not through the wall it faces.
+            ahead = look_point(self.map, pose[0], pose[1], pose[2], self.look_ahead)
             region = nearest_region(self.regions, ahead[0], ahead[1], self.radius)
             if region:
                 shot['region_id'] = region

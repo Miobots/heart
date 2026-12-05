@@ -14,7 +14,7 @@
 use futures::{SinkExt, StreamExt};
 use mio_gateway::outbox::Outbox;
 use mio_gateway::session::{
-    http_status, upload_head, upload_host, Ended, Now, Out, Pose, Robot, Session,
+    http_status, upload_head, upload_target, Ended, Now, Out, Pose, Robot, Session, UploadTarget,
 };
 use rclrs::*;
 use ros_env::diagnostic_msgs::msg::{DiagnosticArray, DiagnosticStatus};
@@ -26,8 +26,11 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message;
 
 /// The supervisor reports once a second. Three missed and it is treated as failed, not as quiet
@@ -136,7 +139,7 @@ fn save_schedule(state: &serde_json::Value) -> std::io::Result<()> {
 /// Where kept pictures wait, and how they reach the Brain. Set once at start.
 struct Pictures {
     dir: PathBuf,
-    host: Option<String>,
+    target: Option<UploadTarget>,
     token: String,
     to_link: UnboundedSender<FromRobot>,
 }
@@ -173,25 +176,65 @@ fn picture_file(dir: &std::path::Path, capture_id: &str) -> Option<(PathBuf, &'s
 }
 
 /// One PUT of one picture over the bulk channel, off the link's loop: a picture never holds up a
-/// command (B0.7). ponytail: plain HTTP, as the link is plain ws; TLS when the link gets it.
+/// command (B0.7). `https` when the link is `wss`; the file is streamed, never read whole.
 async fn put_picture(capture_id: &str) -> Option<u16> {
     let pictures = PICTURES.get()?;
-    let host = pictures.host.as_deref()?;
+    let target = pictures.target.as_ref()?;
     let (path, mime) = picture_file(&pictures.dir, capture_id)?;
-    let body = std::fs::read(path).ok()?;
-    let head = upload_head(host, capture_id, &pictures.token, mime, body.len());
     let exchange = async {
-        let mut stream = tokio::net::TcpStream::connect(host).await.ok()?;
-        stream.write_all(head.as_bytes()).await.ok()?;
-        stream.write_all(&body).await.ok()?;
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response).await.ok()?;
-        http_status(&response)
+        let file = tokio::fs::File::open(path).await.ok()?;
+        let length = file.metadata().await.ok()?.len();
+        let head = upload_head(
+            &target.authority(),
+            capture_id,
+            &pictures.token,
+            mime,
+            length,
+        );
+        let tcp = tokio::net::TcpStream::connect((target.host.as_str(), target.port))
+            .await
+            .ok()?;
+        if target.tls {
+            let name = ServerName::try_from(target.host.clone()).ok()?;
+            send_picture(tls().connect(name, tcp).await.ok()?, head, file).await
+        } else {
+            send_picture(tcp, head, file).await
+        }
     };
     tokio::time::timeout(Duration::from_secs(30), exchange)
         .await
         .ok()
         .flatten()
+}
+
+async fn send_picture<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    head: String,
+    mut file: tokio::fs::File,
+) -> Option<u16> {
+    stream.write_all(head.as_bytes()).await.ok()?;
+    tokio::io::copy(&mut file, &mut stream).await.ok()?;
+    stream.flush().await.ok()?;
+    let mut response = Vec::new();
+    // A server that closes without TLS close_notify ends this in an error; what it said still counts.
+    let _ = stream.read_to_end(&mut response).await;
+    http_status(&response)
+}
+
+/// TLS for the bulk channel, trusting the same roots as the link (Mozilla's, via webpki-roots).
+fn tls() -> TlsConnector {
+    static CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
+    CONNECTOR
+        .get_or_init(|| {
+            let roots = RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            };
+            let config = ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            TlsConnector::from(Arc::new(config))
+        })
+        .clone()
 }
 
 /// Keeps the files in step with the session. A disk that fails costs durability, not the link:
@@ -303,16 +346,18 @@ fn main() -> Result<(), RclrsError> {
 
     let (to_robot, mut for_robot) = unbounded_channel::<Robot>();
     let (to_link, from_robot) = unbounded_channel::<FromRobot>();
-    let host = upload_host(&url);
-    if host.is_none() {
-        log_error!(
+    let target = upload_target(&url);
+    match &target {
+        None => log_error!(&logger, "pictures cannot be uploaded to {url}: not a ws:// or wss:// address"),
+        Some(t) if !t.tls => log_warn!(
             &logger,
-            "pictures cannot be uploaded to {url}: only ws:// has a bulk channel yet"
-        );
+            "the link and picture uploads are plain ws/http: the token is readable on this network, use wss:// off the home LAN"
+        ),
+        Some(_) => {}
     }
     let _ = PICTURES.set(Pictures {
         dir: PathBuf::from(&*capture_dir),
-        host,
+        target,
         token: token.clone(),
         to_link: to_link.clone(),
     });
