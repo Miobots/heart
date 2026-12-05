@@ -1,3 +1,4 @@
+// Modified by MioBots, 2026-12: action return codes for Kilted+, see README.
 use std::{
     error::Error,
     ffi::{CStr, NulError},

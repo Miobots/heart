@@ -13,7 +13,18 @@ applied unchanged: **ros2-rust/ros2_rust#730** ("fix(error): use the 4XXX rcl_ac
 Kilted and later"), open and unreleased when this was vendored on 2026-12-05.
 
 Check it: `diff -r ~/.cargo/registry/src/*/rclrs-0.8.0 third_party/rclrs-0.8.0-patched` shows
-only `src/error.rs` (and this README).
+only `src/error.rs` (which carries a modification notice on its first line), this README and
+`LICENSE`.
+
+## Licence
+
+rclrs is Apache-2.0. The crates.io package ships no licence file, so `LICENSE` is upstream's, from
+ros2-rust/ros2_rust at the commit above. The change to `src/error.rs` is marked in that file, as
+Apache-2.0 §4(b) asks.
+
+CI does not compile this directory: the `gateway` job runs `cargo test` without the `ros` feature,
+on an image with no ROS, and the `ros` build needs a sourced Lyrical. It is built locally by
+`./build.sh --packages-select mio_gateway` and exercised by `foreign_goal_proof.sh`.
 
 ## Why
 
