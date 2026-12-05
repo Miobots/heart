@@ -8,11 +8,14 @@
 //! The Brain's address and the token come from the environment, under the names the Fake Heart
 //! uses: `BRAIN_URL`, `DEV_TOKEN`, `DEVICE_ID`. The token is not a ROS parameter because anything
 //! on the graph can read those. Events wait on disk for the Brain in the `outbox_dir` parameter,
-//! by default `$XDG_STATE_HOME/mio_gateway/outbox` (H3.2).
+//! by default `$XDG_STATE_HOME/mio_gateway/outbox` (H3.2). Pictures `mio_perception` kept wait in
+//! `capture_dir` until the Brain has them (B0.7, HEART_DECISIONS 46).
 
 use futures::{SinkExt, StreamExt};
 use mio_gateway::outbox::Outbox;
-use mio_gateway::session::{Ended, Now, Out, Pose, Robot, Session};
+use mio_gateway::session::{
+    http_status, upload_head, upload_host, Ended, Now, Out, Pose, Robot, Session,
+};
 use rclrs::*;
 use ros_env::diagnostic_msgs::msg::{DiagnosticArray, DiagnosticStatus};
 use ros_env::geometry_msgs::msg::PoseWithCovarianceStamped;
@@ -23,6 +26,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -51,6 +55,13 @@ enum FromRobot {
     },
     Pose(Pose),
     Fault(Option<String>),
+    /// A keyframe `mio_perception` kept, as it published it on `/mio/capture`.
+    Capture(serde_json::Value),
+    /// What the Brain answered to a picture's PUT; `None` if it never answered.
+    Uploaded {
+        capture_id: String,
+        status: Option<u16>,
+    },
 }
 
 /// What the robot half remembers between callbacks.
@@ -122,6 +133,67 @@ fn save_schedule(state: &serde_json::Value) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
+/// Where kept pictures wait, and how they reach the Brain. Set once at start.
+struct Pictures {
+    dir: PathBuf,
+    host: Option<String>,
+    token: String,
+    to_link: UnboundedSender<FromRobot>,
+}
+
+static PICTURES: OnceLock<Pictures> = OnceLock::new();
+
+/// The capture ids with a picture still on the robot.
+fn waiting_pictures() -> Vec<String> {
+    let Some(pictures) = PICTURES.get() else {
+        return Vec::new();
+    };
+    std::fs::read_dir(&pictures.dir)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .filter_map(|name| {
+                    let (id, ext) = name.rsplit_once('.')?;
+                    ["jpg", "png", "webp"].contains(&ext).then(|| id.to_owned())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn picture_file(dir: &std::path::Path, capture_id: &str) -> Option<(PathBuf, &'static str)> {
+    [
+        ("jpg", "image/jpeg"),
+        ("png", "image/png"),
+        ("webp", "image/webp"),
+    ]
+    .into_iter()
+    .map(|(ext, mime)| (dir.join(format!("{capture_id}.{ext}")), mime))
+    .find(|(path, _)| path.exists())
+}
+
+/// One PUT of one picture over the bulk channel, off the link's loop: a picture never holds up a
+/// command (B0.7). ponytail: plain HTTP, as the link is plain ws; TLS when the link gets it.
+async fn put_picture(capture_id: &str) -> Option<u16> {
+    let pictures = PICTURES.get()?;
+    let host = pictures.host.as_deref()?;
+    let (path, mime) = picture_file(&pictures.dir, capture_id)?;
+    let body = std::fs::read(path).ok()?;
+    let head = upload_head(host, capture_id, &pictures.token, mime, body.len());
+    let exchange = async {
+        let mut stream = tokio::net::TcpStream::connect(host).await.ok()?;
+        stream.write_all(head.as_bytes()).await.ok()?;
+        stream.write_all(&body).await.ok()?;
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.ok()?;
+        http_status(&response)
+    };
+    tokio::time::timeout(Duration::from_secs(30), exchange)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Keeps the files in step with the session. A disk that fails costs durability, not the link:
 /// the event is still in memory and still sent — less capable, not broken.
 /// ponytail: blocking writes on the link's thread, a few ms each on an SD card; the robot half
@@ -148,6 +220,30 @@ fn keep(outbox: &mut Option<Outbox>, out: &Out, logger: &Logger) {
                 if let Some(Err(e)) = outbox.as_mut().map(|disk| disk.remove(id)) {
                     log_warn!(logger, "could not delete confirmed event {id}: {e}");
                 }
+            }
+        }
+        Out::Upload(capture_id) => {
+            let capture_id = capture_id.clone();
+            tokio::spawn(async move {
+                let status = put_picture(&capture_id).await;
+                if let Some(pictures) = PICTURES.get() {
+                    let _ = pictures
+                        .to_link
+                        .send(FromRobot::Uploaded { capture_id, status });
+                }
+            });
+        }
+        Out::DropPicture(capture_id) => {
+            let file = PICTURES
+                .get()
+                .and_then(|p| picture_file(&p.dir, capture_id));
+            if let Some(Err(e)) = file.map(|(path, _)| std::fs::remove_file(path)) {
+                log_warn!(logger, "could not delete the picture of {capture_id}: {e}");
+            } else {
+                log_info!(
+                    logger,
+                    "picture of {capture_id} is with the Brain: deleted here"
+                );
             }
         }
         Out::Schedule(state) => {
@@ -194,6 +290,11 @@ fn main() -> Result<(), RclrsError> {
         .default(state_path("mio_gateway/schedule.json").into())
         .read_only()?
         .get();
+    let capture_dir: Arc<str> = node
+        .declare_parameter("capture_dir")
+        .default(state_path("mio/captures").into())
+        .read_only()?
+        .get();
     log_info!(
         &logger,
         "dialling {url} as {device_id}, with {} named place(s)",
@@ -202,6 +303,19 @@ fn main() -> Result<(), RclrsError> {
 
     let (to_robot, mut for_robot) = unbounded_channel::<Robot>();
     let (to_link, from_robot) = unbounded_channel::<FromRobot>();
+    let host = upload_host(&url);
+    if host.is_none() {
+        log_error!(
+            &logger,
+            "pictures cannot be uploaded to {url}: only ws:// has a bulk channel yet"
+        );
+    }
+    let _ = PICTURES.set(Pictures {
+        dir: PathBuf::from(&*capture_dir),
+        host,
+        token: token.clone(),
+        to_link: to_link.clone(),
+    });
 
     // ---- the link half ------------------------------------------------------------------------
     let mut session = Session::new(&device_id, &token, places);
@@ -316,6 +430,15 @@ fn main() -> Result<(), RclrsError> {
         },
     )?;
 
+    // Keyframes `mio_perception` kept (H7.2): each becomes an `obs.capture`, its picture uploaded
+    // once the Brain confirms it.
+    let tx = to_link.clone();
+    let _captures = node.create_subscription("mio/capture", move |shot: Text| {
+        if let Ok(shot) = serde_json::from_str(&shot.data) {
+            let _ = tx.send(FromRobot::Capture(shot));
+        }
+    })?;
+
     let say_logger = logger.clone();
     let (tx, commands) = (to_link, executor.commands().clone());
     // `run` keeps going whether or not the promise is kept; the names are only to say so.
@@ -399,7 +522,7 @@ fn main() -> Result<(), RclrsError> {
 }
 
 /// What the robot said, as the session hears it.
-fn heard(session: &mut Session, event: FromRobot, now: Now) -> Vec<Out> {
+fn heard(session: &mut Session, event: FromRobot, now: Now, logger: &Logger) -> Vec<Out> {
     match event {
         FromRobot::NavReady(ready) => session.nav_ready(ready, now),
         FromRobot::VoiceReady(ready) => session.voice_ready(ready, now),
@@ -417,6 +540,16 @@ fn heard(session: &mut Session, event: FromRobot, now: Now) -> Vec<Out> {
             Vec::new()
         }
         FromRobot::Fault(fault) => session.fault(fault, now),
+        FromRobot::Capture(shot) => session.capture(&shot, now).unwrap_or_else(|e| {
+            log_error!(logger, "a capture the Brain would refuse was dropped: {e}");
+            Vec::new()
+        }),
+        FromRobot::Uploaded { capture_id, status } => {
+            if !matches!(status, Some(200 | 201)) {
+                log_warn!(logger, "upload of {capture_id}: {status:?}");
+            }
+            session.uploaded(&capture_id, status, now)
+        }
     }
 }
 
@@ -500,7 +633,7 @@ async fn offline<F: Future>(
         let outs = tokio::select! {
             done = &mut until => return done,
             _ = every_second.tick() => session.clock(now(start)),
-            Some(event) = from_robot.recv() => heard(session, event, now(start)),
+            Some(event) = from_robot.recv() => heard(session, event, now(start), logger),
         };
         for out in outs {
             match out {
@@ -546,9 +679,10 @@ where
             _ = every_second.tick() => {
                 let mut outs = session.clock(now(start));
                 outs.extend(session.tick(now(start)));
+                outs.extend(session.uploads(&waiting_pictures(), now(start)));
                 outs
             }
-            Some(event) = from_robot.recv() => heard(session, event, now(start)),
+            Some(event) = from_robot.recv() => heard(session, event, now(start), logger),
         };
         if session.welcomed() && !welcomed {
             welcomed = true;

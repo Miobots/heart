@@ -707,5 +707,296 @@
       <direction>0 0 -1</direction>
     </light>
 
+    <!-- SIM.H4: things a person asks the robot about, where the robot's camera (13 cm up, tilted
+         up) can see them. Twice life size (the keys three times) so a 640x480 frame from a metre away still shows them;
+         the glasses stand open on the coffee table's near edge, the keys hang on the kitchen
+         counter's front, the phone stands with its screen lit, the mug is a scanned Fuel model. Visual only: nothing to bump into. -->
+    <model name="prop_glasses">
+      <static>true</static>
+      <pose>1.40 -2.00 0.366 0 0 0</pose>
+      <link name="link">
+        <visual name="rim_l">
+          <pose>-0.066 0 0.052 1.5708 0 0</pose>
+          <geometry><cylinder><radius>0.052</radius><length>0.01</length></cylinder></geometry>
+          <material><ambient>0.05 0.05 0.05 1</ambient><diffuse>0.05 0.05 0.05 1</diffuse><specular>0.6 0.6 0.6 1</specular></material>
+        </visual>
+        <visual name="lens_l">
+          <pose>-0.066 -0.001 0.052 1.5708 0 0</pose>
+          <geometry><cylinder><radius>0.044</radius><length>0.011</length></cylinder></geometry>
+          <material><ambient>0.55 0.65 0.75 1</ambient><diffuse>0.55 0.65 0.75 1</diffuse><specular>0.6 0.6 0.6 1</specular></material>
+          <transparency>0.35</transparency>
+        </visual>
+        <visual name="temple_l">
+          <pose>-0.116 0.130 0.080 0 0 0</pose>
+          <geometry><box><size>0.006 0.26 0.008</size></box></geometry>
+          <material><ambient>0.05 0.05 0.05 1</ambient><diffuse>0.05 0.05 0.05 1</diffuse><specular>0.6 0.6 0.6 1</specular></material>
+        </visual>
+        <visual name="hinge_l">
+          <pose>-0.116 0 0.080 0 0 0</pose>
+          <geometry><box><size>0.024 0.012 0.012</size></box></geometry>
+          <material><ambient>0.05 0.05 0.05 1</ambient><diffuse>0.05 0.05 0.05 1</diffuse><specular>0.6 0.6 0.6 1</specular></material>
+        </visual>
+        <visual name="rim_r">
+          <pose>0.066 0 0.052 1.5708 0 0</pose>
+          <geometry><cylinder><radius>0.052</radius><length>0.01</length></cylinder></geometry>
+          <material><ambient>0.05 0.05 0.05 1</ambient><diffuse>0.05 0.05 0.05 1</diffuse><specular>0.6 0.6 0.6 1</specular></material>
+        </visual>
+        <visual name="lens_r">
+          <pose>0.066 -0.001 0.052 1.5708 0 0</pose>
+          <geometry><cylinder><radius>0.044</radius><length>0.011</length></cylinder></geometry>
+          <material><ambient>0.55 0.65 0.75 1</ambient><diffuse>0.55 0.65 0.75 1</diffuse><specular>0.6 0.6 0.6 1</specular></material>
+          <transparency>0.35</transparency>
+        </visual>
+        <visual name="temple_r">
+          <pose>0.116 0.130 0.080 0 0 0</pose>
+          <geometry><box><size>0.006 0.26 0.008</size></box></geometry>
+          <material><ambient>0.05 0.05 0.05 1</ambient><diffuse>0.05 0.05 0.05 1</diffuse><specular>0.6 0.6 0.6 1</specular></material>
+        </visual>
+        <visual name="hinge_r">
+          <pose>0.116 0 0.080 0 0 0</pose>
+          <geometry><box><size>0.024 0.012 0.012</size></box></geometry>
+          <material><ambient>0.05 0.05 0.05 1</ambient><diffuse>0.05 0.05 0.05 1</diffuse><specular>0.6 0.6 0.6 1</specular></material>
+        </visual>
+        <visual name="bridge">
+          <pose>0 0 0.084 0 0 0</pose>
+          <geometry><box><size>0.036 0.008 0.008</size></box></geometry>
+          <material><ambient>0.05 0.05 0.05 1</ambient><diffuse>0.05 0.05 0.05 1</diffuse><specular>0.6 0.6 0.6 1</specular></material>
+        </visual>
+      </link>
+    </model>
+    <model name="prop_keys">
+      <static>true</static>
+      <pose>8.62 -3.35 0.66 0 0 1.5708</pose>
+      <link name="link">
+        <visual name="hook">
+          <pose>0 0.01 0.048 1.5708 0 0</pose>
+          <geometry><cylinder><radius>0.009000000000000001</radius><length>0.02</length></cylinder></geometry>
+          <material><ambient>0.2 0.2 0.2 1</ambient><diffuse>0.2 0.2 0.2 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="ring">
+          <pose>0 0 0 1.5708 0 0</pose>
+          <geometry><cylinder><radius>0.039</radius><length>0.0045000000000000005</length></cylinder></geometry>
+          <material><ambient>0.75 0.75 0.78 1</ambient><diffuse>0.75 0.75 0.78 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="ring_hole">
+          <pose>0 -0.0001 0 1.5708 0 0</pose>
+          <geometry><cylinder><radius>0.03</radius><length>0.0048000000000000004</length></cylinder></geometry>
+          <material><ambient>0.85 0.85 0.87 1</ambient><diffuse>0.85 0.85 0.87 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="head_0">
+          <pose>-0.0313 -0.0020 -0.0648 1.5708 0.450 0</pose>
+          <geometry><cylinder><radius>0.036000000000000004</radius><length>0.006</length></cylinder></geometry>
+          <material><ambient>0.8 0.62 0.22 1</ambient><diffuse>0.8 0.62 0.22 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="head_hole_0">
+          <pose>-0.0313 -0.0025 -0.0648 1.5708 0.450 0</pose>
+          <geometry><cylinder><radius>0.009000000000000001</radius><length>0.0063</length></cylinder></geometry>
+          <material><ambient>0.85 0.85 0.87 1</ambient><diffuse>0.85 0.85 0.87 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="blade_0">
+          <pose>-0.0757 -0.0020 -0.1567 0 0.450 0</pose>
+          <geometry><box><size>0.013499999999999998 0.0054 0.126</size></box></geometry>
+          <material><ambient>0.8 0.62 0.22 1</ambient><diffuse>0.8 0.62 0.22 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="tooth_0_0">
+          <pose>-0.0506 -0.0020 -0.1288 0 0.450 0</pose>
+          <geometry><box><size>0.009000000000000001 0.0054 0.012</size></box></geometry>
+          <material><ambient>0.8 0.62 0.22 1</ambient><diffuse>0.8 0.62 0.22 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="tooth_0_1">
+          <pose>-0.0610 -0.0020 -0.1504 0 0.450 0</pose>
+          <geometry><box><size>0.009000000000000001 0.0054 0.012</size></box></geometry>
+          <material><ambient>0.8 0.62 0.22 1</ambient><diffuse>0.8 0.62 0.22 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="tooth_0_2">
+          <pose>-0.0714 -0.0020 -0.1721 0 0.450 0</pose>
+          <geometry><box><size>0.009000000000000001 0.0054 0.012</size></box></geometry>
+          <material><ambient>0.8 0.62 0.22 1</ambient><diffuse>0.8 0.62 0.22 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="tooth_0_3">
+          <pose>-0.0819 -0.0020 -0.1937 0 0.450 0</pose>
+          <geometry><box><size>0.009000000000000001 0.0054 0.012</size></box></geometry>
+          <material><ambient>0.8 0.62 0.22 1</ambient><diffuse>0.8 0.62 0.22 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="head_1">
+          <pose>0.0000 -0.0040 -0.0720 1.5708 -0.000 0</pose>
+          <geometry><cylinder><radius>0.036000000000000004</radius><length>0.006</length></cylinder></geometry>
+          <material><ambient>0.72 0.72 0.76 1</ambient><diffuse>0.72 0.72 0.76 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="head_hole_1">
+          <pose>0.0000 -0.0045 -0.0720 1.5708 -0.000 0</pose>
+          <geometry><cylinder><radius>0.009000000000000001</radius><length>0.0063</length></cylinder></geometry>
+          <material><ambient>0.85 0.85 0.87 1</ambient><diffuse>0.85 0.85 0.87 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="blade_1">
+          <pose>0.0000 -0.0040 -0.1740 0 -0.000 0</pose>
+          <geometry><box><size>0.013499999999999998 0.0054 0.126</size></box></geometry>
+          <material><ambient>0.72 0.72 0.76 1</ambient><diffuse>0.72 0.72 0.76 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="tooth_1_0">
+          <pose>0.0105 -0.0040 -0.1380 0 -0.000 0</pose>
+          <geometry><box><size>0.009000000000000001 0.0054 0.012</size></box></geometry>
+          <material><ambient>0.72 0.72 0.76 1</ambient><diffuse>0.72 0.72 0.76 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="tooth_1_1">
+          <pose>0.0105 -0.0040 -0.1620 0 -0.000 0</pose>
+          <geometry><box><size>0.009000000000000001 0.0054 0.012</size></box></geometry>
+          <material><ambient>0.72 0.72 0.76 1</ambient><diffuse>0.72 0.72 0.76 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="tooth_1_2">
+          <pose>0.0105 -0.0040 -0.1860 0 -0.000 0</pose>
+          <geometry><box><size>0.009000000000000001 0.0054 0.012</size></box></geometry>
+          <material><ambient>0.72 0.72 0.76 1</ambient><diffuse>0.72 0.72 0.76 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="tooth_1_3">
+          <pose>0.0105 -0.0040 -0.2100 0 -0.000 0</pose>
+          <geometry><box><size>0.009000000000000001 0.0054 0.012</size></box></geometry>
+          <material><ambient>0.72 0.72 0.76 1</ambient><diffuse>0.72 0.72 0.76 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="head_2">
+          <pose>0.0313 -0.0060 -0.0648 1.5708 -0.450 0</pose>
+          <geometry><cylinder><radius>0.036000000000000004</radius><length>0.006</length></cylinder></geometry>
+          <material><ambient>0.85 0.66 0.25 1</ambient><diffuse>0.85 0.66 0.25 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="head_hole_2">
+          <pose>0.0313 -0.0065 -0.0648 1.5708 -0.450 0</pose>
+          <geometry><cylinder><radius>0.009000000000000001</radius><length>0.0063</length></cylinder></geometry>
+          <material><ambient>0.85 0.85 0.87 1</ambient><diffuse>0.85 0.85 0.87 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="blade_2">
+          <pose>0.0757 -0.0060 -0.1567 0 -0.450 0</pose>
+          <geometry><box><size>0.013499999999999998 0.0054 0.126</size></box></geometry>
+          <material><ambient>0.85 0.66 0.25 1</ambient><diffuse>0.85 0.66 0.25 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="tooth_2_0">
+          <pose>0.0695 -0.0060 -0.1197 0 -0.450 0</pose>
+          <geometry><box><size>0.009000000000000001 0.0054 0.012</size></box></geometry>
+          <material><ambient>0.85 0.66 0.25 1</ambient><diffuse>0.85 0.66 0.25 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="tooth_2_1">
+          <pose>0.0799 -0.0060 -0.1413 0 -0.450 0</pose>
+          <geometry><box><size>0.009000000000000001 0.0054 0.012</size></box></geometry>
+          <material><ambient>0.85 0.66 0.25 1</ambient><diffuse>0.85 0.66 0.25 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="tooth_2_2">
+          <pose>0.0904 -0.0060 -0.1629 0 -0.450 0</pose>
+          <geometry><box><size>0.009000000000000001 0.0054 0.012</size></box></geometry>
+          <material><ambient>0.85 0.66 0.25 1</ambient><diffuse>0.85 0.66 0.25 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+        <visual name="tooth_2_3">
+          <pose>0.1008 -0.0060 -0.1845 0 -0.450 0</pose>
+          <geometry><box><size>0.009000000000000001 0.0054 0.012</size></box></geometry>
+          <material><ambient>0.85 0.66 0.25 1</ambient><diffuse>0.85 0.66 0.25 1</diffuse><specular>0.8 0.8 0.8 1</specular></material>
+        </visual>
+      </link>
+    </model>
+    <model name="prop_phone">
+      <static>true</static>
+      <pose>1.85 -1.99 0.366 -0.12 0 0</pose>
+      <link name="link">
+        <visual name="body">
+          <pose>0 0 0.155 0 0 0</pose>
+          <geometry><box><size>0.15 0.016 0.31</size></box></geometry>
+          <material><ambient>0.03 0.03 0.03 1</ambient><diffuse>0.03 0.03 0.03 1</diffuse><specular>0.5 0.5 0.5 1</specular></material>
+        </visual>
+        <visual name="screen">
+          <pose>0 -0.0085 0.155 0 0 0</pose>
+          <geometry><box><size>0.132 0.001 0.2635</size></box></geometry>
+          <material><ambient>0.15 0.35 0.75 1</ambient><diffuse>0.15 0.35 0.75 1</diffuse><specular>0.5 0.5 0.5 1</specular><emissive>0.15 0.35 0.75 1</emissive></material>
+        </visual>
+        <visual name="icon_0">
+          <pose>-0.0472 -0.0092 0.2418 0 0 0</pose>
+          <geometry><box><size>0.021 0.001 0.021</size></box></geometry>
+          <material><ambient>0.9 0.3 0.2 1</ambient><diffuse>0.9 0.3 0.2 1</diffuse><specular>0.5 0.5 0.5 1</specular><emissive>0.9 0.3 0.2 1</emissive></material>
+        </visual>
+        <visual name="icon_1">
+          <pose>-0.0158 -0.0092 0.2418 0 0 0</pose>
+          <geometry><box><size>0.021 0.001 0.021</size></box></geometry>
+          <material><ambient>0.2 0.8 0.3 1</ambient><diffuse>0.2 0.8 0.3 1</diffuse><specular>0.5 0.5 0.5 1</specular><emissive>0.2 0.8 0.3 1</emissive></material>
+        </visual>
+        <visual name="icon_2">
+          <pose>0.0158 -0.0092 0.2418 0 0 0</pose>
+          <geometry><box><size>0.021 0.001 0.021</size></box></geometry>
+          <material><ambient>0.95 0.8 0.1 1</ambient><diffuse>0.95 0.8 0.1 1</diffuse><specular>0.5 0.5 0.5 1</specular><emissive>0.95 0.8 0.1 1</emissive></material>
+        </visual>
+        <visual name="icon_3">
+          <pose>0.0472 -0.0092 0.2418 0 0 0</pose>
+          <geometry><box><size>0.021 0.001 0.021</size></box></geometry>
+          <material><ambient>0.9 0.9 0.9 1</ambient><diffuse>0.9 0.9 0.9 1</diffuse><specular>0.5 0.5 0.5 1</specular><emissive>0.9 0.9 0.9 1</emissive></material>
+        </visual>
+        <visual name="icon_4">
+          <pose>-0.0472 -0.0092 0.2015 0 0 0</pose>
+          <geometry><box><size>0.021 0.001 0.021</size></box></geometry>
+          <material><ambient>0.2 0.8 0.3 1</ambient><diffuse>0.2 0.8 0.3 1</diffuse><specular>0.5 0.5 0.5 1</specular><emissive>0.2 0.8 0.3 1</emissive></material>
+        </visual>
+        <visual name="icon_5">
+          <pose>-0.0158 -0.0092 0.2015 0 0 0</pose>
+          <geometry><box><size>0.021 0.001 0.021</size></box></geometry>
+          <material><ambient>0.95 0.8 0.1 1</ambient><diffuse>0.95 0.8 0.1 1</diffuse><specular>0.5 0.5 0.5 1</specular><emissive>0.95 0.8 0.1 1</emissive></material>
+        </visual>
+        <visual name="icon_6">
+          <pose>0.0158 -0.0092 0.2015 0 0 0</pose>
+          <geometry><box><size>0.021 0.001 0.021</size></box></geometry>
+          <material><ambient>0.9 0.9 0.9 1</ambient><diffuse>0.9 0.9 0.9 1</diffuse><specular>0.5 0.5 0.5 1</specular><emissive>0.9 0.9 0.9 1</emissive></material>
+        </visual>
+        <visual name="icon_7">
+          <pose>0.0472 -0.0092 0.2015 0 0 0</pose>
+          <geometry><box><size>0.021 0.001 0.021</size></box></geometry>
+          <material><ambient>0.9 0.3 0.2 1</ambient><diffuse>0.9 0.3 0.2 1</diffuse><specular>0.5 0.5 0.5 1</specular><emissive>0.9 0.3 0.2 1</emissive></material>
+        </visual>
+        <visual name="icon_8">
+          <pose>-0.0472 -0.0092 0.1612 0 0 0</pose>
+          <geometry><box><size>0.021 0.001 0.021</size></box></geometry>
+          <material><ambient>0.95 0.8 0.1 1</ambient><diffuse>0.95 0.8 0.1 1</diffuse><specular>0.5 0.5 0.5 1</specular><emissive>0.95 0.8 0.1 1</emissive></material>
+        </visual>
+        <visual name="icon_9">
+          <pose>-0.0158 -0.0092 0.1612 0 0 0</pose>
+          <geometry><box><size>0.021 0.001 0.021</size></box></geometry>
+          <material><ambient>0.9 0.9 0.9 1</ambient><diffuse>0.9 0.9 0.9 1</diffuse><specular>0.5 0.5 0.5 1</specular><emissive>0.9 0.9 0.9 1</emissive></material>
+        </visual>
+        <visual name="icon_10">
+          <pose>0.0158 -0.0092 0.1612 0 0 0</pose>
+          <geometry><box><size>0.021 0.001 0.021</size></box></geometry>
+          <material><ambient>0.9 0.3 0.2 1</ambient><diffuse>0.9 0.3 0.2 1</diffuse><specular>0.5 0.5 0.5 1</specular><emissive>0.9 0.3 0.2 1</emissive></material>
+        </visual>
+        <visual name="icon_11">
+          <pose>0.0472 -0.0092 0.1612 0 0 0</pose>
+          <geometry><box><size>0.021 0.001 0.021</size></box></geometry>
+          <material><ambient>0.2 0.8 0.3 1</ambient><diffuse>0.2 0.8 0.3 1</diffuse><specular>0.5 0.5 0.5 1</specular><emissive>0.2 0.8 0.3 1</emissive></material>
+        </visual>
+        <visual name="icon_12">
+          <pose>-0.0472 -0.0092 0.1209 0 0 0</pose>
+          <geometry><box><size>0.021 0.001 0.021</size></box></geometry>
+          <material><ambient>0.9 0.9 0.9 1</ambient><diffuse>0.9 0.9 0.9 1</diffuse><specular>0.5 0.5 0.5 1</specular><emissive>0.9 0.9 0.9 1</emissive></material>
+        </visual>
+        <visual name="icon_13">
+          <pose>-0.0158 -0.0092 0.1209 0 0 0</pose>
+          <geometry><box><size>0.021 0.001 0.021</size></box></geometry>
+          <material><ambient>0.9 0.3 0.2 1</ambient><diffuse>0.9 0.3 0.2 1</diffuse><specular>0.5 0.5 0.5 1</specular><emissive>0.9 0.3 0.2 1</emissive></material>
+        </visual>
+        <visual name="icon_14">
+          <pose>0.0158 -0.0092 0.1209 0 0 0</pose>
+          <geometry><box><size>0.021 0.001 0.021</size></box></geometry>
+          <material><ambient>0.2 0.8 0.3 1</ambient><diffuse>0.2 0.8 0.3 1</diffuse><specular>0.5 0.5 0.5 1</specular><emissive>0.2 0.8 0.3 1</emissive></material>
+        </visual>
+        <visual name="icon_15">
+          <pose>0.0472 -0.0092 0.1209 0 0 0</pose>
+          <geometry><box><size>0.021 0.001 0.021</size></box></geometry>
+          <material><ambient>0.95 0.8 0.1 1</ambient><diffuse>0.95 0.8 0.1 1</diffuse><specular>0.5 0.5 0.5 1</specular><emissive>0.95 0.8 0.1 1</emissive></material>
+        </visual>
+        <visual name="camera">
+          <pose>0 -0.0092 0.2976 1.5708 0 0</pose>
+          <geometry><cylinder><radius>0.008</radius><length>0.001</length></cylinder></geometry>
+          <material><ambient>0.1 0.1 0.1 1</ambient><diffuse>0.1 0.1 0.1 1</diffuse><specular>0.5 0.5 0.5 1</specular></material>
+        </visual>
+      </link>
+    </model>
+    <include>
+      <uri>https://fuel.gazebosim.org/1.0/GoogleResearch/models/Cole_Hardware_Mug_Classic_Blue</uri>
+      <name>prop_mug</name>
+      <static>true</static>
+      <pose>1.05 -1.95 0.366 0 0 0</pose>
+    </include>
+
   </world>
 </sdf>

@@ -70,7 +70,7 @@ def generate_launch_description():
     gateway_arg = DeclareLaunchArgument(
         'gateway',
         default_value='false',
-        description='Also start mio_gateway, which dials the Brain. Needs DEV_TOKEN in the '
+        description='Also start mio_gateway, which dials the Brain, and the keyframes it uploads. Needs DEV_TOKEN in the '
                     'environment, and BRAIN_URL unless the Brain is at ws://127.0.0.1:8080/ws'
     )
     regions_arg = DeclareLaunchArgument(
@@ -114,6 +114,15 @@ def generate_launch_description():
         output='screen',
     )
 
+    # Keeps keyframes for the Brain's memory (H7.2); the gateway announces and uploads them.
+    keyframes = Node(
+        condition=IfCondition(LaunchConfiguration('gateway')),
+        package='mio_perception',
+        executable='keyframes',
+        parameters=[{'regions_file': LaunchConfiguration('regions_file'), 'use_sim_time': use_sim_time}],
+        output='screen',
+    )
+
     return LaunchDescription([
         world_arg,
         map_arg,
@@ -125,4 +134,5 @@ def generate_launch_description():
         nav2,
         rviz,
         gateway,
+        keyframes,
     ])
