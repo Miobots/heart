@@ -10,8 +10,9 @@
 //   3. give up: say so on /mio/say, and report DOCK_FAILED on /diagnostics. It does not retry by
 //      itself after that: an endless nudge at the dock reads as a bug, not as engineering.
 //
-// Low battery: below `low_battery` percent, not charging, the robot cancels whatever Nav2 goal it
-// has (a patrol, a "go to the kitchen"), says `low_battery_line` and docks. Cancel, not finish: a
+// Low battery (HEART_DECISIONS 26, thresholds are parameters): below `warn_battery` (25 %), not
+// charging, it only warns — BATTERY_LOW on /diagnostics. Below `low_battery` (15 %) it cancels
+// whatever Nav2 goal it has (a patrol, a "go to the kitchen"), says `low_battery_line` and docks. Cancel, not finish: a
 // goal can be long and the margin to reach the dock is what the threshold is for. It does this
 // once per discharge — it re-arms when the level is back above `low_battery_clear` or it charges.
 //
@@ -55,7 +56,9 @@ public:
   MioPower()
   : Node("mio_power")
   {
-    low_ = declare_parameter("low_battery", 20.0);  // percent; HEART_DECISIONS 26: configuration
+    // percent; HEART_DECISIONS 26: warn 25, force-dock 15 — configuration, not constants
+    warn_ = declare_parameter("warn_battery", 25.0);
+    low_ = declare_parameter("low_battery", 15.0);
     clear_ = declare_parameter("low_battery_clear", 30.0);
     reapproaches_ = declare_parameter("reapproaches", 1);
     backoff_ = declare_parameter("backoff_distance", 1.2);  // m out from the dock
@@ -280,7 +283,7 @@ private:
     s.name = "mio_docking";
     if (state_ == "failed") {
       s.level = DiagnosticStatus::ERROR, s.message = "DOCK_FAILED";
-    } else if (level_ >= 0 && level_ < low_ && !charging_) {
+    } else if (level_ >= 0 && level_ < warn_ && !charging_) {
       s.level = DiagnosticStatus::WARN, s.message = "BATTERY_LOW";
     } else {
       s.level = DiagnosticStatus::OK, s.message = "OK";
@@ -309,7 +312,7 @@ private:
     say_->publish(m);
   }
 
-  double low_, clear_, backoff_, side_, dock_x_ = 0, dock_y_ = 0, dock_yaw_ = 0, level_ = -1;
+  double warn_, low_, clear_, backoff_, side_, dock_x_ = 0, dock_y_ = 0, dock_yaw_ = 0, level_ = -1;
   int64_t reapproaches_;
   int round_ = 0, wait_ = 0;
   bool nav_busy_ = false, charging_ = false, low_handled_ = false, gave_up_ = false, fault_ = false;
