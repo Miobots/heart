@@ -10,6 +10,10 @@ pub mod session;
 use serde_json::{Map, Value};
 
 const MAX_BYTES: usize = 512 * 1024;
+/// `CaptureUpload.MAX_BYTES`: the largest picture an `obs.capture` may announce.
+const CAPTURE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const DOCK_ACTIONS: &[&str] = &["dock", "undock"];
+const DOCK_TRIGGERS: &[&str] = &["command", "low_battery"];
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct WireError {
@@ -39,6 +43,20 @@ fn number(value: Option<&Value>) -> bool {
 
 fn positive_int(value: Option<&Value>) -> bool {
     value.and_then(Value::as_u64).is_some_and(|n| n > 0)
+}
+
+fn count(value: Option<&Value>) -> bool {
+    value.and_then(Value::as_u64).is_some()
+}
+
+fn boolean(value: Option<&Value>) -> bool {
+    value.and_then(Value::as_bool).is_some()
+}
+
+fn one_of(value: Option<&Value>, allowed: &[&str]) -> bool {
+    value
+        .and_then(Value::as_str)
+        .is_some_and(|s| allowed.contains(&s))
 }
 
 fn pose(value: Option<&Value>) -> bool {
@@ -139,10 +157,12 @@ fn kinds_for(topic: &str) -> Option<&'static [&'static str]> {
     Some(match topic {
         "sys.hello" | "sys.approval" | "sys.killswitch" | "voice.speak" | "nav.goto"
         | "nav.cancel" | "sched.window" | "region.upsert" | "region.confirm" | "zone.upsert"
-        | "mcp.request" => &["CMD", "ACK"],
+        | "mcp.request" | "view.grant" | "dock.start" | "dock.undock" | "patrol.start"
+        | "patrol.stop" => &["CMD", "ACK"],
         "sys.welcome" | "sys.receipt" => &["ACK"],
         "sys.heartbeat" | "nav.feedback" | "nav.result" | "sched.fired" | "obs.sighting"
-        | "diag.fault" | "mcp.response" => &["EVT"],
+        | "diag.fault" | "mcp.response" | "obs.capture" | "dock.feedback" | "dock.result"
+        | "patrol.feedback" | "patrol.result" => &["EVT"],
         "sys.error" => &["ERR"],
         "state.pose" | "state.battery" | "map.snapshot" => &["TELEM"],
         "cap.manifest" => &["EVT", "QRY", "RPY"],
@@ -160,11 +180,15 @@ pub fn known_topic(topic: &str) -> bool {
 /// Events that never wait in the outbox: each is re-sent anyway or is stale a moment later
 /// (ENVELOPE §5). `miobots-protocol/conformance/outbox.json` is the list the Brain confirms by, and
 /// the conformance test holds this one to it.
-const NEVER_QUEUED: [&str; 6] = [
+const NEVER_QUEUED: [&str; 10] = [
     "sys.heartbeat",
     "cap.manifest",
     "sys.devices",
     "nav.feedback",
+    "dock.feedback",
+    "patrol.feedback",
+    "reminder.snapshot",
+    "alert.update",
     "mcp.response",
     "mcp.notification",
 ];
@@ -215,6 +239,82 @@ fn payload_valid(topic: &str, payload: &Map<String, Value>) -> bool {
                 && pose(get("pose"))
                 && optional_text(payload, "region_id")
                 && optional_text(payload, "thumbnail_url")
+                && optional_text(payload, "capture_id")
+        }
+        "obs.capture" => {
+            text(get("capture_id"))
+                && pose(get("pose"))
+                && optional_text(payload, "region_id")
+                && get("image").and_then(record).is_some_and(|image| {
+                    image
+                        .get("bytes")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|n| n > 0 && n <= CAPTURE_MAX_BYTES)
+                        && one_of(
+                            image.get("mime"),
+                            &["image/jpeg", "image/png", "image/webp"],
+                        )
+                        && image
+                            .get("sha256")
+                            .and_then(Value::as_str)
+                            .is_some_and(|h| {
+                                h.len() == 64
+                                    && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                            })
+                        && positive_int(image.get("width"))
+                        && positive_int(image.get("height"))
+                })
+        }
+        "view.grant" => {
+            get("ticket").and_then(Value::as_str).is_some_and(|t| {
+                t.len() >= 32
+                    && t.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            }) && text(get("app_id"))
+                && number(get("expires_at"))
+        }
+        "dock.feedback" => {
+            one_of(get("action"), DOCK_ACTIONS)
+                && one_of(get("trigger"), DOCK_TRIGGERS)
+                && one_of(
+                    get("phase"),
+                    &["navigating", "approaching", "retrying", "undocking"],
+                )
+                && positive_int(get("attempt"))
+        }
+        "dock.result" => {
+            one_of(get("action"), DOCK_ACTIONS)
+                && one_of(get("trigger"), DOCK_TRIGGERS)
+                && boolean(get("success"))
+                && count(get("attempts"))
+                && optional_text(payload, "reason")
+                && optional_pose(payload, "pose")
+                && optional_text(payload, "capture_id")
+        }
+        "patrol.start" => {
+            text(get("patrol_id"))
+                && get("waypoints")
+                    .and_then(Value::as_array)
+                    .is_some_and(|points| {
+                        !points.is_empty()
+                            && points.iter().all(|point| {
+                                point.as_object().is_some_and(|p| {
+                                    p.len() == 1 && (text(p.get("region")) || pose(p.get("pose")))
+                                })
+                            })
+                    })
+                && (!payload.contains_key("laps") || positive_int(get("laps")))
+        }
+        "patrol.stop" => text(get("patrol_id")),
+        "patrol.feedback" => {
+            text(get("patrol_id")) && positive_int(get("lap")) && count(get("waypoint_index"))
+        }
+        "patrol.result" => {
+            text(get("patrol_id"))
+                && boolean(get("success"))
+                && count(get("laps_done"))
+                && count(get("waypoints_reached"))
+                && optional_text(payload, "reason")
         }
         "diag.fault" => {
             text(get("subsystem"))

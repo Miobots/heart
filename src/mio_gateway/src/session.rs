@@ -1486,6 +1486,25 @@ mod tests {
             "unsupported"
         );
 
+        // Known to the contract, not built yet (protocol #29): refused, never an error.
+        for (topic, payload) in [
+            (
+                "view.grant",
+                json!({ "ticket": "a".repeat(32), "app_id": "app", "expires_at": WALL + 60_000 }),
+            ),
+            ("dock.start", json!({})),
+            ("dock.undock", json!({})),
+            (
+                "patrol.start",
+                json!({ "patrol_id": "p1", "waypoints": [{ "region": "kitchen" }] }),
+            ),
+            ("patrol.stop", json!({ "patrol_id": "p1" })),
+        ] {
+            let outs = sent(&session.inbound(&cmd(topic, "N1", topic, payload), at(160)));
+            assert_eq!(outs[0]["kind"], "ACK", "{topic}");
+            assert_eq!(outs[0]["payload"]["reason"], "unsupported", "{topic}");
+        }
+
         let unknown = cmd("nav.teleport", "T1", "t-1", json!({}));
         let outs = sent(&session.inbound(&unknown, at(200)));
         assert_eq!(outs[0]["kind"], "ERR");
