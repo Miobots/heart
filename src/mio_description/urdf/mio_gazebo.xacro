@@ -114,6 +114,16 @@
       <joint_name>left_wheel_joint</joint_name>
       <joint_name>right_wheel_joint</joint_name>
     </plugin>
+
+    <!-- Where the robot really is in the world (ground truth), on gz /mio/pose. Sim only: the
+         simulated battery (mio_sim sim_battery) charges from it when the robot is on the dock's
+         contacts. Nothing that drives reads it; the robot localizes from /scan and /odom. -->
+    <plugin filename="gz-sim-pose-publisher-system" name="gz::sim::systems::PosePublisher">
+      <publish_link_pose>false</publish_link_pose>
+      <publish_model_pose>true</publish_model_pose>
+      <use_pose_vector_msg>false</use_pose_vector_msg>
+      <update_frequency>20</update_frequency>
+    </plugin>
   </gazebo>
 
 </robot>

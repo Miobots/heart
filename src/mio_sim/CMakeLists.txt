@@ -2,6 +2,17 @@ cmake_minimum_required(VERSION 3.12)
 project(mio_sim)
 
 find_package(ament_cmake REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(sensor_msgs REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(yaml_cpp_vendor REQUIRED)
+find_package(yaml-cpp REQUIRED)
+
+# The simulated battery (SIM.H5): what the real ADC driver will publish, from Gazebo's poses.
+add_executable(sim_battery src/sim_battery.cpp)
+target_compile_features(sim_battery PRIVATE cxx_std_17)
+target_link_libraries(sim_battery rclcpp::rclcpp ${sensor_msgs_TARGETS} ${geometry_msgs_TARGETS} yaml-cpp::yaml-cpp)
+install(TARGETS sim_battery DESTINATION lib/${PROJECT_NAME})
 
 install(
   DIRECTORY config launch models worlds

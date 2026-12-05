@@ -129,6 +129,25 @@ def generate_launch_description():
         parameters=[{'use_sim_time': True}],
     )
 
+    # 6. The simulated battery (SIM.H5), on /battery_state as the real ADC driver will be. It charges
+    #    only on the dock's contacts, which it finds in the world's dock database (mio_docking); a world
+    #    with no database has no dock and the battery only drains. Where the robot really is comes
+    #    from Gazebo (/mio_sim/ground_truth, in ros_gz_bridge.yaml), not from AMCL or odometry.
+    battery = Node(
+        package='mio_sim',
+        executable='sim_battery',
+        output='screen',
+        parameters=[{
+            'use_sim_time': True,
+            'level': LaunchConfiguration('battery'),
+            'docks_file': PathJoinSubstitution([
+                get_package_share_directory('mio_docking'), 'config', 'docks',
+                [LaunchConfiguration('world'), '.yaml']]),
+        }],
+    )
+    battery_arg = DeclareLaunchArgument(
+        'battery', default_value='80.0', description='Battery level to start at, percent')
+
     # model:// URIs (the small house's furniture, the obstacle box) resolve from mio_sim/models.
     model_path = AppendEnvironmentVariable(
         'GZ_SIM_RESOURCE_PATH', os.path.join(pkg_mio_sim, 'models'))
@@ -148,4 +167,6 @@ def generate_launch_description():
         spawn_robot,
         ros_gz_bridge,
         safety_supervisor,
+        battery_arg,
+        battery,
     ])

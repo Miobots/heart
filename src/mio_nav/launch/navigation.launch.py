@@ -5,6 +5,11 @@ Run after `sim.launch.py`:
 then click "Nav2 Goal" in RViz. This wraps nav2_bringup rather than re-describing its nodes;
 everything robot-specific lives in config/nav2_params.yaml.
 
+It also starts the robot's own behaviours (behaviours:=false leaves them out): mio_power — docking
+with its failure ladder and the low-battery return — and mio_patrol (mio_docking). The docking
+server itself is Nav2's, started by nav2_bringup with this world's docks
+(mio_docking/config/docks/<world>.yaml).
+
 With `gateway:=true` it also starts mio_gateway, so the Brain can send the goals:
     DEV_TOKEN=... BRAIN_URL=ws://<brain>:8080/ws ros2 launch mio_nav navigation.launch.py gateway:=true
 """
@@ -16,6 +21,7 @@ from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
+from nav2_common.launch import RewrittenYaml
 
 # Sanitize Snap environment contamination if running from VS Code / terminal Snap
 if 'LD_LIBRARY_PATH' in os.environ:
@@ -37,6 +43,7 @@ if 'XDG_DATA_DIRS' in os.environ:
 def generate_launch_description():
     pkg_mio_nav = get_package_share_directory('mio_nav')
     pkg_nav2_bringup = get_package_share_directory('nav2_bringup')
+    pkg_mio_docking = get_package_share_directory('mio_docking')
 
     # The world the robot is in picks its saved map and named places; map:= / regions_file:= still
     # override either. Must match the world sim.launch.py was started with.
@@ -79,13 +86,26 @@ def generate_launch_description():
         description='Where the named places of this map are, for goals the Brain sends by name'
     )
 
+    behaviours_arg = DeclareLaunchArgument(
+        'behaviours',
+        default_value='true',
+        description='Start mio_power (docking ladder, low-battery return) and mio_patrol'
+    )
+
     use_sim_time = LaunchConfiguration('use_sim_time')
+    docks_file = PathJoinSubstitution([pkg_mio_docking, 'config', 'docks', [world, '.yaml']])
+    # The docking server's docks are per world; added here so nav2_params.yaml stays one file.
+    params = RewrittenYaml(
+        source_file=LaunchConfiguration('params_file'),
+        param_rewrites={'docking_server.ros__parameters.dock_database': docks_file},
+        convert_types=True,
+    )
 
     nav2 = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(os.path.join(pkg_nav2_bringup, 'launch', 'bringup_launch.py')),
         launch_arguments={
             'map': LaunchConfiguration('map'),
-            'params_file': LaunchConfiguration('params_file'),
+            'params_file': params,
             'use_sim_time': use_sim_time,
             'autostart': 'true',
             # No keepout or speed masks exist for this map yet.
@@ -114,6 +134,22 @@ def generate_launch_description():
         output='screen',
     )
 
+    power = Node(
+        condition=IfCondition(LaunchConfiguration('behaviours')),
+        package='mio_docking',
+        executable='mio_power',
+        parameters=[{'use_sim_time': use_sim_time, 'docks_file': docks_file}],
+        output='screen',
+    )
+    patrol = Node(
+        condition=IfCondition(LaunchConfiguration('behaviours')),
+        package='mio_docking',
+        executable='mio_patrol',
+        parameters=[{'use_sim_time': use_sim_time,
+                     'regions_file': LaunchConfiguration('regions_file')}],
+        output='screen',
+    )
+
     return LaunchDescription([
         world_arg,
         map_arg,
@@ -122,7 +158,10 @@ def generate_launch_description():
         use_rviz_arg,
         gateway_arg,
         regions_arg,
+        behaviours_arg,
         nav2,
+        power,
+        patrol,
         rviz,
         gateway,
     ])
