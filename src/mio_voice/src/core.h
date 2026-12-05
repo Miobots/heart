@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace mio {
@@ -164,5 +165,13 @@ struct RouteOptions {
 Reply route(const Tables& tables, const World& world, std::string_view transcript,
             const std::string& stt_lang, int64_t now_ms, const ModelFn& model,
             const RouteOptions& options = {});
+
+// ---- audio ------------------------------------------------------------------------------------
+
+/// The lead-in for speech that began at sample `onset` (kLeadIn, HEART_DECISIONS 51): the span
+/// [first, second) of up to `lead` samples ending at `onset`, out of the held samples
+/// [held_start, held_end). Empty when `onset` is not inside what is held, as when the voice
+/// detector's 32-bit sample count has wrapped (after ~37 h at 16 kHz).
+std::pair<size_t, size_t> lead_in_span(size_t onset, size_t held_start, size_t held_end, size_t lead);
 
 }  // namespace mio

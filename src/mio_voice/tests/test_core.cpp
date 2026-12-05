@@ -64,6 +64,14 @@ int main() {
   CHECK_EQ(normalize("كتني"), normalize("کتنی"));                  // Arabic kaf/yeh vs the Urdu ones
   CHECK_EQ(normalize("۷۶ فیصد"), "76 فیصد");                        // Urdu digits
   CHECK(has_arabic_script("بیٹری") && !has_arabic_script("battery"));
+
+  // ---- the lead-in in front of a stretch of speech ----
+  using Span = std::pair<size_t, size_t>;
+  CHECK((lead_in_span(1000, 0, 2000, 400) == Span{600, 1000}));
+  CHECK((lead_in_span(100, 0, 2000, 400) == Span{0, 100}));       // less was heard before it
+  CHECK((lead_in_span(5000, 4800, 9000, 400) == Span{4800, 5000}));
+  CHECK((lead_in_span(0, 4800, 9000, 400) == Span{0, 0}));        // the sample count wrapped
+  CHECK((lead_in_span(9500, 4800, 9000, 400) == Span{9500, 9500}));
   CHECK(edit_distance(to_utf32("kitten"), to_utf32("sitting")) == 3);
   CHECK(edit_distance(split_words("go to the kitchen"), split_words("go to kitchen now")) == 2);
   CHECK(edit_distance(std::u32string(), to_utf32("abc")) == 3);

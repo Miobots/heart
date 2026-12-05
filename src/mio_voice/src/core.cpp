@@ -499,4 +499,9 @@ Reply route(const Tables& tables, const World& world, std::string_view transcrip
   return reply;
 }
 
+std::pair<size_t, size_t> lead_in_span(size_t onset, size_t held_start, size_t held_end, size_t lead) {
+  if (onset < held_start || onset > held_end) return {onset, onset};
+  return {std::max(held_start, onset - std::min(onset, lead)), onset};
+}
+
 }  // namespace mio

@@ -289,6 +289,13 @@ Vad::Vad(const std::string& model_path, float min_silence_s, double lead_in_s)
 Vad::~Vad() { SherpaOnnxDestroyVoiceActivityDetector(vad_); }
 
 void Vad::feed(const float* samples, int n) {
+  // The detector counts samples in an int32, which wraps after ~37 h at 16 kHz; `listen` only
+  // resets it after a reply. So it starts again from zero about once an hour, between stretches of
+  // speech. Speech beginning just after loses part of its lead-in, once.
+  if (recent_start_ + recent_.size() > static_cast<size_t>(kSampleRate) * 3600 && !speaking() &&
+      SherpaOnnxVoiceActivityDetectorEmpty(vad_)) {
+    reset();
+  }
   recent_.insert(recent_.end(), samples, samples + n);
   if (recent_.size() > static_cast<size_t>(kSampleRate) * 40) {  // a stretch is at most 12 s: keep 20
     const size_t drop = recent_.size() - static_cast<size_t>(kSampleRate) * 20;
@@ -314,10 +321,11 @@ std::optional<std::vector<float>> Vad::pop() {
   SherpaOnnxVoiceActivityDetectorPop(vad_);
 
   // In front of it goes what the microphone heard just before (kLeadIn).
-  const size_t end = std::min(onset, recent_start_ + recent_.size());
-  const size_t begin = std::min(end, std::max(recent_start_, onset - std::min(onset, lead_in_)));
-  samples.insert(samples.begin(), recent_.begin() + static_cast<std::ptrdiff_t>(begin - recent_start_),
-                 recent_.begin() + static_cast<std::ptrdiff_t>(end - recent_start_));
+  const auto [begin, end] = lead_in_span(onset, recent_start_, recent_start_ + recent_.size(), lead_in_);
+  if (begin < end) {
+    samples.insert(samples.begin(), recent_.begin() + static_cast<std::ptrdiff_t>(begin - recent_start_),
+                   recent_.begin() + static_cast<std::ptrdiff_t>(end - recent_start_));
+  }
   last_lead_ = end - begin;
   last_start_ = onset - last_lead_;
   return samples;
@@ -380,8 +388,11 @@ namespace {
 
 /// Starts `argv` with the given stdin/stdout (-1 leaves stdout alone, and gives stdin /dev/null).
 /// `environment` replaces the child's environment when non-empty.
+/// `own_group` puts the child in a process group of its own, so that it and everything it starts
+/// can be signalled together.
 pid_t spawn(const std::vector<std::string>& argv, int stdin_fd, int stdout_fd,
-            const std::string& stderr_path = "", const std::vector<std::string>& environment = {}) {
+            const std::string& stderr_path = "", const std::vector<std::string>& environment = {},
+            bool own_group = false) {
   posix_spawn_file_actions_t actions;
   posix_spawn_file_actions_init(&actions);
   if (stdin_fd >= 0) {
@@ -400,10 +411,18 @@ pid_t spawn(const std::vector<std::string>& argv, int stdin_fd, int stdout_fd,
   for (const std::string& e : environment) env.push_back(const_cast<char*>(e.c_str()));
   env.push_back(nullptr);
 
+  posix_spawnattr_t attributes;
+  posix_spawnattr_init(&attributes);
+  if (own_group) {
+    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
+    posix_spawnattr_setpgroup(&attributes, 0);
+  }
+
   pid_t pid = -1;
-  const int error = posix_spawnp(&pid, argv[0].c_str(), &actions, nullptr, args.data(),
+  const int error = posix_spawnp(&pid, argv[0].c_str(), &actions, &attributes, args.data(),
                                  environment.empty() ? environ : env.data());
   posix_spawn_file_actions_destroy(&actions);
+  posix_spawnattr_destroy(&attributes);
   if (error != 0) throw std::runtime_error("cannot start " + argv[0] + ": " + std::strerror(error));
   return pid;
 }
@@ -412,12 +431,23 @@ void make_pipe(int fds[2]) {
   if (pipe2(fds, O_CLOEXEC) != 0) throw std::runtime_error("pipe failed");
 }
 
+void close_pipe(int fds[2]) {
+  close(fds[0]);
+  close(fds[1]);
+}
+
 }  // namespace
 
 Capture::Capture(const std::string& shell_command) {
   int fds[2];
   make_pipe(fds);
-  pid_ = spawn({"/bin/sh", "-c", shell_command}, -1, fds[1]);
+  try {
+    // Its own group: --capture-cmd may be a pipeline, and all of it has to stop in ~Capture.
+    pid_ = spawn({"/bin/sh", "-c", shell_command}, -1, fds[1], "", {}, true);
+  } catch (...) {
+    close_pipe(fds);
+    throw;
+  }
   close(fds[1]);
   fd_ = fds[0];
 
@@ -449,7 +479,7 @@ Capture::Capture(const std::string& shell_command) {
 }
 
 Capture::~Capture() {
-  kill(pid_, SIGTERM);
+  kill(-pid_, SIGTERM);
   reader_.join();
   close(fd_);
   waitpid(pid_, nullptr, 0);
@@ -477,7 +507,13 @@ void play(const std::string& shell_command, const std::vector<float>& samples, i
   }
   int fds[2];
   make_pipe(fds);
-  const pid_t pid = spawn({"/bin/sh", "-c", command}, fds[0], -1);
+  pid_t pid = -1;
+  try {
+    pid = spawn({"/bin/sh", "-c", command}, fds[0], -1);
+  } catch (...) {
+    close_pipe(fds);
+    throw;
+  }
   close(fds[0]);
   const std::string pcm = to_pcm16(samples);
   for (size_t sent = 0; sent < pcm.size();) {
@@ -519,7 +555,13 @@ LanguageModel::Run LanguageModel::complete(const std::string& prompt, const nloh
   const double start = now_ms();
   int fds[2];
   make_pipe(fds);
-  const pid_t pid = spawn(argv, -1, fds[1], llama_dir_ + "/../llama.log", environment);
+  pid_t pid = -1;
+  try {
+    pid = spawn(argv, -1, fds[1], llama_dir_ + "/../llama.log", environment);
+  } catch (...) {
+    close_pipe(fds);
+    throw;
+  }
   close(fds[1]);
   spawns++;
 
