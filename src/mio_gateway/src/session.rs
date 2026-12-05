@@ -800,7 +800,7 @@ impl Session {
                 }
             }
         }
-        let laps = payload["laps"].as_u64().unwrap_or(1).max(1) as usize;
+        let laps = crate::whole(payload.get("laps")).unwrap_or(1).max(1) as usize;
         let why = if let Some(code) = &self.fault {
             let mut answer = refusal("active_fault");
             answer["details"] = json!({ "code": code });
@@ -2502,6 +2502,22 @@ mod tests {
         assert_eq!(
             events(&outs, "dock.result")[0]["payload"]["reason"],
             "DOCK_FAILED"
+        );
+    }
+
+    #[test]
+    fn laps_written_as_2_0_are_two_laps_as_typescript_reads_them() {
+        let mut session = ready();
+        let start =
+            json!({ "patrol_id": "pat-1", "waypoints": [{ "region": "kitchen" }], "laps": 2.0 });
+        let outs = session.inbound(&cmd("patrol.start", "P1", "p-1", start), at(100));
+        let route: Vec<String> = ["kitchen", "kitchen"].map(String::from).into();
+        assert_eq!(
+            robot(&outs),
+            vec![Robot::Patrol {
+                corr_id: "P1".into(),
+                route
+            }]
         );
     }
 
