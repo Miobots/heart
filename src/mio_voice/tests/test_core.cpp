@@ -98,8 +98,15 @@ int main() {
   // The spotter wakes it only when the opening words come close to a wake spelling (decision 53).
   CHECK(wakes(tables, split_words("hey mio stop"), false));         // the words alone are enough
   CHECK(!wakes(tables, split_words("hey my friend"), false));
-  CHECK(wakes(tables, split_words("hey my friend"), true));          // close, and the spotter agrees
-  CHECK(wakes(tables, split_words("emil go to the living room"), true));
+  CHECK(wakes(tables, split_words("he meo louder"), true));          // one edit, and the spotter agrees
+  CHECK(!wakes(tables, split_words("he meo louder"), false));
+  // Two edits let everyday openers through whenever the spotter fires (second review of PR #24):
+  // "hey you" ~ "hey miu", "hello my" ~ "hello mio", "hey mike" ~ "hey miyo", "amigo" ~ "emiyo".
+  for (const char* opener : {"hey you", "ok so", "hey so", "hi im", "hello my", "hey mom", "hey man",
+                             "hey mike", "hi mom", "a demo", "amigo", "he might", "hey my friend",
+                             "emil go to the living room"}) {
+    CHECK(!wakes(tables, split_words(std::string(opener) + " come here"), true));
+  }
   CHECK(!wakes(tables, split_words("my dear mr bennett replied"), true));  // VOICE_EVAL 4a
   CHECK(!wakes(tables, split_words("in my organization"), true));
   CHECK(!wakes(tables, split_words("my glasses"), true));            // never loosened: "mio" is "my"

@@ -154,17 +154,19 @@ battery, map), speech, and everything after. `mio_bringup` has no launch files y
 pipeline running standalone on a laptop — wake phrase, whisper.cpp, the four stages, a ~1B model as
 a child process, Piper voices — with its tests passing and the whole chain running with the network
 removed. One person has recorded the corpus and it has been tuned on half of it: on the other half
-it wakes on 63 of 82 clips and answers 44 of them correctly, a listed command in about 3.5 s, and
-it woke on nothing in 3.3 h of speech that never says "Hey Mio" (HEART_DECISIONS 53; it woke on 78
-and 53 when the keyword spotter alone could wake it, and about 30 times an hour). **Moved to the
+it wakes on 51 of 82 clips and answers 37 of them correctly, a listed command in about 3.5 s, and
+it woke on nothing in 3.3 h of narrated speech that never says "Hey Mio" — in-sample, since that
+set chose the rule; at most about 0.9 an hour at 95% (HEART_DECISIONS 53; it woke on 78 and 53 when
+the keyword spotter alone could wake it, and about 30 times an hour). **Moved to the
 backlog, not done:** a second speaker, a live-microphone session, and the third of listed requests
 still heard wrongly — the vault's `03 Engineering/Backlog/H4.0_VOICE_FOLLOWUPS.md` and
 `VOICE_EVAL.md`.
 
 **The keyword spotter never wakes it alone (HEART_DECISIONS 53).** A stretch of speech wakes it when
 its opening words are a `wake` spelling in `config/phrases.tsv`, or when the spotter fires and those
-words are within two edits of one (`wakes` in `core.cpp`). Do not loosen that without re-running
-`eval --background` on `scripts/fetch_background.sh`'s set.
+words are within one edit of one of five letters or more (`wakes` in `core.cpp`). Two edits let
+"hey you", "hello my" and "amigo" through. Do not loosen that without re-running `eval --background`
+on `scripts/fetch_background.sh`'s set — and that set chose the rule, so it is not a fresh test.
 
 **Two things a change to `mio_voice` must keep (HEART_DECISIONS 51).** A stretch of speech is handed
 on with the 0.4 s the microphone heard before it (`kLeadIn`): without it the keyword spotter fired

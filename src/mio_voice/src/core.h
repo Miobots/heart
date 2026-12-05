@@ -145,8 +145,8 @@ std::string strip_wake(const Tables& tables, const std::string& normalized, size
 
 /// Whether a stretch of speech is someone calling it (HEART_DECISIONS 53), from the words its
 /// opening transcribes to and whether the keyword spotter fired on it. The opening words alone
-/// wake it when they are a `wake` spelling; the spotter only when they are also within two edits
-/// of one. The spotter alone does not: at the threshold that hears one person's "Hey Mio" it fired
+/// wake it when they are a `wake` spelling; the spotter only when they are also within one edit
+/// of one of five letters or more. The spotter alone does not: at the threshold that hears one person's "Hey Mio" it fired
 /// on one stretch of ordinary speech in fourteen, about 30 an hour (VOICE_EVAL 4a, 4b).
 bool wakes(const Tables& tables, const std::vector<std::string>& opening, bool spotted);
 

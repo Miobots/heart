@@ -35,7 +35,7 @@ network. See "Proving it is offline" below.
 | Part | Engine | Where |
 |---|---|---|
 | Speech to text | whisper.cpp v1.9.5, compiled in, CPU only | `Stt` in `src/engines.cpp` |
-| Wake phrase | a stretch of speech's first 2.5 s, transcribed as English, opens with a `wake` spelling; **or** sherpa-onnx's keyword spotter fires on it (`config/keywords.txt`) **and** those opening words are within two edits of one (`--wake both`, the default; HEART_DECISIONS 53). The spotter alone no longer wakes it: it fired on ordinary speech about 30 times an hour. `--wake either` is the old rule, `--wake kws` and `--wake stt` use one detector alone | `wakes` in `src/core.cpp`; `spot`, `opening_words` in `src/main.cpp` |
+| Wake phrase | a stretch of speech's first 2.5 s, transcribed as English, opens with a `wake` spelling; **or** sherpa-onnx's keyword spotter fires on it (`config/keywords.txt`) **and** those opening words are within one edit of one of five letters or more (`--wake both`, the default; HEART_DECISIONS 53). The spotter alone no longer wakes it: it fired on ordinary speech about 30 times an hour. `--wake either` is the old rule, `--wake kws` and `--wake stt` use one detector alone | `wakes` in `src/core.cpp`; `spot`, `opening_words` in `src/main.cpp` |
 | End of speech | Silero VAD, through sherpa-onnx | `Vad` |
 | Speech out | Piper voices `ur_PK-fasih-medium` and `en_US-lessac-medium`, on the sherpa-onnx runtime | `Tts` |
 | Language model | a ~1B GGUF model run by llama.cpp's `llama-completion`, **one child process per request** — loads, answers, unloads (HEART_DECISIONS §5) | `LanguageModel` |

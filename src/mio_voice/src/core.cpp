@@ -342,7 +342,8 @@ std::string strip_wake(const Tables& tables, const std::string& normalized, size
 }
 
 bool wakes(const Tables& tables, const std::vector<std::string>& opening, bool spotted) {
-  return wake_length(tables, opening) > 0 || (spotted && wake_length(tables, opening, 2) > 0);
+  // One edit, not two: two let "hey you", "hello my", "hey mike" and "amigo" through (VOICE_EVAL 4b).
+  return wake_length(tables, opening) > 0 || (spotted && wake_length(tables, opening, 1) > 0);
 }
 
 std::vector<Sighting> search(const World& world, const std::string& normalized) {

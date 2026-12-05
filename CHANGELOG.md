@@ -5,6 +5,18 @@ found to be wrong. See `HANDOFF.md` for the current state and the next step.
 
 ---
 
+## 2026-12-06 — Second review: a spotter hit needs the opening words within one edit, not two
+
+Two edits let everyday openers through whenever the spotter fired: "hey you", "ok so", "hello my",
+"hey mom", "hey man", "hey mike", "a demo", "amigo" and more, now negative cases in `test_core`.
+`wakes` allows one edit, on spellings of five letters or more; "hemiho" is gone (no `dev` clip, and
+"he might" is within two edits of it). `dev` woken 59 / 81 (was 67), `test` 51 / 82 (was 63),
+woken and answered right 37 / 82 (was 44); background false wakes still 0 in 3.3 h — in-sample,
+narrated speech, not conversation. `fetch_background.sh` now checks every download and the
+measured WAVs against `scripts/background.sums`. VOICE_EVAL §4b, HEART_DECISIONS 53.
+
+---
+
 ## 2026-12-06 — The keyword spotter no longer wakes the voice pipeline alone
 
 At threshold 0.0003 the spotter woke it about 30 times an hour on speech that never says "Hey Mio"
