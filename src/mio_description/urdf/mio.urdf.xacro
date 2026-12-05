@@ -13,8 +13,11 @@
   <!-- IMU Sensor -->
   <xacro:include filename="sensors/imu.xacro"/>
 
-  <!-- Face camera -->
-  <xacro:include filename="sensors/camera.xacro"/>
+  <!-- Face camera. camera:=false drops it, for headless runs that don't need its rendering. -->
+  <xacro:arg name="camera" default="true"/>
+  <xacro:if value="$(arg camera)">
+    <xacro:include filename="sensors/camera.xacro"/>
+  </xacro:if>
 
   <!-- Gazebo Jetty (gz-sim 10) Physics & Plugins -->
   <xacro:include filename="mio_gazebo.xacro"/>

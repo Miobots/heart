@@ -14,9 +14,14 @@ chosen (HARDWARE.md C3). RViz's `sim.rviz` shows it in a Camera panel.
 
 `world:=small_house` is AWS RoboMaker's Small House (MIT-0): bedroom, living room, dining, kitchen,
 87 pieces of furniture. The models are fetched by `sim-assets.repos` into `sim_assets/` (gitignored,
-~82 MB) and installed by `mio_sim`; the world file is ours. `world` now takes a name, not a path
-(`home_arena` stays the default, so every existing run and the saved map are unchanged). `build.sh`
-builds only `src/`, so the house's Gazebo Classic package is never built.
+~82 MB) and installed by `mio_sim`; the world file is ours. `build.sh` builds only `src/`, so the
+house's Gazebo Classic package is never built.
+
+**Breaking: `sim.launch.py world:=` now takes a name, not a path** — `world:=small_house`, resolved
+to `mio_sim/worlds/<name>.sdf`. The old form `world:=/full/path/home_arena.sdf` is not rejected: `.sdf`
+is appended, it silently resolves to `/full/path/home_arena.sdf.sdf` (a relative path to
+`worlds/<path>.sdf.sdf`), and Gazebo fails to find it. A run that left `world` at its default
+(`home_arena`) is unchanged, and so is the saved map.
 
 ```bash
 mkdir -p sim_assets && vcs import sim_assets < sim-assets.repos && ./build.sh
@@ -57,6 +62,16 @@ next goal "succeeded" with AMCL putting the robot in the kitchen and Gazebo 4.8 
 the opposite way. Teleporting exaggerates it, but a person standing a fallen robot up does the same.
 Clearing the tip-over lock should probably make the robot relocalize (or at least spread AMCL's
 particles) before it accepts a goal — open question for HEART_DECISIONS.
+
+**Fixed after review.** `sim.launch.py` forces the NVIDIA renderer only when its kernel module is
+loaded too (`/proc/driver/nvidia/version`), not on the userspace files alone, which broke sensor
+rendering. `mio_sim` reconfigures when `sim-assets.repos` or the fetched models change, so a later
+`vcs import` or a bumped pin is picked up by the next build; the first fetch into a workspace that
+had no `sim_assets/` still needs `./build.sh --packages-select mio_sim --cmake-force-configure`,
+which the missing-models warning now says. An `<inertial>` with no closing tag after it stops the
+configure with an error instead of hanging it. `camera:=false` on `sim.launch.py` (and
+`rsp.launch.py`) leaves the face camera out of the robot, for headless runs that don't need it;
+the default is unchanged.
 
 **Not done:** the camera renders in every world, including the headless proofs — one more load on a
 machine that H3.3 found can fall behind. Picture frames in the house render blank (upstream's

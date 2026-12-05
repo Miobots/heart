@@ -25,8 +25,10 @@ if 'XDG_DATA_DIRS' in os.environ:
 
 # Render on the NVIDIA GPU when there is one. On a hybrid laptop Gazebo otherwise renders the camera
 # and the GPU LiDAR on the integrated GPU, and in small_house the LiDAR then falls to ~8 Hz of its 10.
+# Both files: the EGL vendor file alone is the userspace, and with no loaded kernel module forcing
+# the NVIDIA vendor breaks sensor rendering instead of speeding it up.
 NVIDIA_EGL = '/usr/share/glvnd/egl_vendor.d/10_nvidia.json'
-if os.path.exists(NVIDIA_EGL):
+if os.path.exists(NVIDIA_EGL) and os.path.exists('/proc/driver/nvidia/version'):
     os.environ.setdefault('__NV_PRIME_RENDER_OFFLOAD', '1')
     os.environ.setdefault('__GLX_VENDOR_LIBRARY_NAME', 'nvidia')
     os.environ.setdefault('__EGL_VENDOR_LIBRARY_FILENAMES', NVIDIA_EGL)
@@ -56,6 +58,12 @@ def generate_launch_description():
     )
 
     world = PathJoinSubstitution([pkg_mio_sim, 'worlds', [LaunchConfiguration('world'), '.sdf']])
+    camera_arg = DeclareLaunchArgument(
+        'camera',
+        default_value='true',
+        description='Give the robot its face camera; false skips rendering it (headless proofs)'
+    )
+
     x = LaunchConfiguration('x')
     y = LaunchConfiguration('y')
     z = LaunchConfiguration('z')
@@ -67,7 +75,7 @@ def generate_launch_description():
         PythonLaunchDescriptionSource(
             os.path.join(pkg_mio_description, 'launch', 'rsp.launch.py')
         ),
-        launch_arguments={'use_sim_time': 'true'}.items()
+        launch_arguments={'use_sim_time': 'true', 'camera': LaunchConfiguration('camera')}.items()
     )
 
     # 2. Start Gazebo Jetty (gz-sim 10) - GUI or Headless
@@ -133,6 +141,7 @@ def generate_launch_description():
         z_arg,
         yaw_arg,
         headless_arg,
+        camera_arg,
         rsp_launch,
         gz_sim_gui,
         gz_sim_headless,
