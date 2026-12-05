@@ -5,6 +5,130 @@ found to be wrong. See `HANDOFF.md` for the current state and the next step.
 
 ---
 
+## 2026-12-05 — H4.0 accepted for one speaker; review fixes
+
+`H4.0` is done for one speaker, measured on that person's recordings (HEART_DECISIONS 52). What its
+exit check also asked for — false triggers per hour (before `H4.1`), a live-microphone session, a
+second speaker, the transcript audit, the voices' listening check, `base` against `small`, and
+recognition — is in the vault's backlog, `03 Engineering/Backlog/H4.0_VOICE_FOLLOWUPS.md`. Review
+fixes on the way: the VAD's sample count wrapping after ~37 h no longer breaks the lead-in, pipes are
+closed when a child fails to start, the whole capture pipeline is stopped on exit, and
+`MIO_VOICE_CORE_ONLY` lets CI run `test_core`.
+
+---
+
+## 2026-11-25 — The robot keeps and fires its own reminders (SIM.H1)
+
+`mio_gateway` takes `sched.window` — the next 72 h of reminders, already expanded by the Brain — and
+replaces whatever it held. It fires each occurrence on the robot's own wall clock, **connected or
+not**: the text goes out on `/mio/say` (`std_msgs/String`, for the voice node to speak) and a
+`sched.fired` event goes through the outbox like any other fact, stamped at the announcement. The
+window and what has fired are written to `schedule_file` (default
+`$XDG_STATE_HOME/mio_gateway/schedule.json`, written whole and renamed), so a restart neither forgets a
+reminder nor repeats one. A moment that passed while the robot was off is announced up to 15 min late
+and not after (`LATE_GRACE_MS`; a missed one is not reported yet — no topic for it). The manifest now
+says `reminders: available`.
+
+The logic is in `session.rs` (`clock()`, `restore_schedule()`); `main.rs` calls `clock()` every
+second, and `offline()` now keeps calling it while a dial hangs or the link is down.
+
+Run in Gazebo against Brain `feat/reminders` (vault STATUS has it): "remind me to check the oven in one
+minute" → window saved on the robot → Brain killed → `/mio/say` "Check the oven" 0.64 s after it was
+due, the firing waiting on disk → Brain back → recorded once, outbox empty → gateway restarted → the
+schedule restored and nothing announced again. `cargo test`: 28 + 3 conformance.
+
+**The Brain is heard aloud.** `voice.speak` is now said on `/mio/say` too — but only while a speaker
+is subscribed there (`mio_voice`'s `mio_say`, branch `feat/voice-say`); with none, it is refused as
+before, at once. The manifest's `local-voice` follows the same check: `degraded`, "speaks, but does
+not listen yet", while a speaker is up, `unavailable` otherwise. Run in Gazebo: "say salam in urdu"
+→ heard in Urdu ("سلام", 103 ms to synthesise), then English; a one-minute reminder spoken 0.8 s after
+it was due and recorded once by the Brain.
+
+**Fixed after review.** (1) A reminder due in the same second the link was declared dead was marked
+fired but never said nor stored: `talk()` dropped every output after `Close`, and after a failed send.
+It now runs `clock()` before `tick()` and handles every output that is not for the wire (disk, robot)
+before it sends anything or closes. (2) An occurrence stayed in the schedule after it was handled, so
+once `fired` forgot it (4 days) it came due again and the schedule file was rewritten every second;
+`clock()` now drops each moment from the schedule once handled. (3) A `voice.speak` with empty text
+is refused as `invalid_speak_payload` (as the Fake Heart does), not `local_voice_unavailable`. (4)
+`schedule_file` is fsynced before the rename. `cargo test`: 30 + 3 conformance.
+
+---
+
+## 2026-11-25 — A face camera, a whole house to drive in, and its map
+
+The robot has a forward camera (`mio_description/urdf/sensors/camera.xacro`: 640×480, 15 Hz, ~70°,
+under the LiDAR's scan plane, tilted up 0.2 rad), bridged to `/camera/image_raw` and
+`/camera/camera_info` in `camera_optical_frame`. Its numbers are placeholders until the camera is
+chosen (HARDWARE.md C3). RViz's `sim.rviz` shows it in a Camera panel.
+
+`world:=small_house` is AWS RoboMaker's Small House (MIT-0): bedroom, living room, dining, kitchen,
+87 pieces of furniture. The models are fetched by `sim-assets.repos` into `sim_assets/` (gitignored,
+~82 MB) and installed by `mio_sim`; the world file is ours. `build.sh` builds only `src/`, so the
+house's Gazebo Classic package is never built.
+
+**Breaking: `sim.launch.py world:=` now takes a name, not a path** — `world:=small_house`, resolved
+to `mio_sim/worlds/<name>.sdf`. The old form `world:=/full/path/home_arena.sdf` is not rejected: `.sdf`
+is appended, it silently resolves to `/full/path/home_arena.sdf.sdf` (a relative path to
+`worlds/<path>.sdf.sdf`), and Gazebo fails to find it. A run that left `world` at its default
+(`home_arena`) is unchanged, and so is the saved map.
+
+```bash
+mkdir -p sim_assets && vcs import sim_assets < sim-assets.repos && ./build.sh
+ros2 launch mio_sim sim_rviz.launch.py world:=small_house     # Gazebo 3D window + RViz with the camera
+```
+
+Measured headless, small_house: real-time factor 1.00, camera 14.8 Hz, LiDAR 9.2–9.7 Hz, Gazebo
+~360 MB; 0.3 m/s for ~2 s drove `/odom` to x = 0.63.
+
+**Found:** upstream's world loads in Gazebo Classic only. gz-sim 10 refused it for invalid inertia
+(46 models give a mass with no inertia; the shoe rack lists `ixx` twice and `izz` never), so
+`mio_sim` drops those blocks when installing (every piece is static). And gz-sim does not pass a
+wrapping model's `<static>` down to the model it includes, so the furniture was loose and the house
+ran at 0.4× real time; the world now includes each piece as static.
+
+**Found:** on this hybrid laptop Gazebo rendered on the Intel iGPU, and the LiDAR fell to ~8.4 Hz in
+the house. `sim.launch.py` now renders on the NVIDIA GPU when its EGL vendor file exists.
+
+**The house is mapped** (`mio_nav/maps/small_house.{pgm,yaml}`, 18.75 × 11.2 m at 5 cm). Mapped
+with `mapping.launch.py` and Nav2's `navigation_launch.py` (no AMCL) driving the robot through 12
+stops in every room, planning into unknown space: all 12 succeeded, ~5 min. Its walls match the
+house's reference map to within 5 cm, so the map frame is the world frame and the robot's spawn at
+the origin is AMCL's initial pose, as for `home_arena`.
+
+`navigation.launch.py world:=small_house` picks that map and `small_house.regions.json` (kitchen,
+dining room, living room, bedroom, gym, front door — each checked to have 0.35 m clear on the map);
+`world` defaults to `home_arena`, and `map:=` / `regions_file:=` still override. With AMCL on the
+saved map, the robot reached all six places in turn (18–35 s each). At the front door AMCL put it
+0.24 m from where Gazebo had it — inside Nav2's 0.25 m goal tolerance, one sample, not yet measured
+properly.
+
+**I3b ran here** (vault `STATUS.md` has the run): the real Brain, through gateway `main`, drove the
+robot to the house's kitchen, cancelled a drive on "stop", and explained an `active_fault` refusal.
+
+**Found — a righted robot doesn't know where it is.** For the refusal the robot was tipped and set
+upright with Gazebo's `set_pose`, which also turned it round. AMCL never noticed: after `~/clear` the
+next goal "succeeded" with AMCL putting the robot in the kitchen and Gazebo 4.8 m away, having driven
+the opposite way. Teleporting exaggerates it, but a person standing a fallen robot up does the same.
+Clearing the tip-over lock should probably make the robot relocalize (or at least spread AMCL's
+particles) before it accepts a goal — open question for HEART_DECISIONS.
+
+**Fixed after review.** `sim.launch.py` forces the NVIDIA renderer only when its kernel module is
+loaded too (`/proc/driver/nvidia/version`), not on the userspace files alone, which broke sensor
+rendering. `mio_sim` reconfigures when `sim-assets.repos` or the fetched models change, so a later
+`vcs import` or a bumped pin is picked up by the next build; the first fetch into a workspace that
+had no `sim_assets/` still needs `./build.sh --packages-select mio_sim --cmake-force-configure`,
+which the missing-models warning now says. An `<inertial>` with no closing tag after it stops the
+configure with an error instead of hanging it. `camera:=false` on `sim.launch.py` (and
+`rsp.launch.py`) leaves the face camera out of the robot, for headless runs that don't need it;
+the default is unchanged.
+
+**Not done:** the camera renders in every world, including the headless proofs — one more load on a
+machine that H3.3 found can fall behind. Picture frames in the house render blank (upstream's
+texture paths point outside the package).
+
+---
+
 ## 2026-11-23 — H4.0: it wakes for a person now, and answers in seconds
 
 One speaker recorded the 163-clip corpus. The first pass over it found that `mio_voice` woke on 18

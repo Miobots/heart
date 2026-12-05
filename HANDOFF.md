@@ -98,6 +98,27 @@ we deliberately did not build.
 
 ---
 
+## The small house (sim only, 2026-11-25)
+
+AWS RoboMaker's Small House, mapped (`mio_nav/maps/small_house`). Its models are not in this repo:
+
+```bash
+mkdir -p sim_assets && vcs import sim_assets < sim-assets.repos
+./build.sh --packages-select mio_sim --cmake-force-configure   # first fetch: mio_sim must reconfigure
+ros2 launch mio_sim sim.launch.py world:=small_house           # a name, not a path
+ros2 launch mio_nav navigation.launch.py world:=small_house    # its map and named places
+```
+
+- `world:=` must match in both launches. It takes a name; an old-style path silently gets a second
+  `.sdf` and is not found (see `CHANGELOG.md`, 2026-11-25).
+- Gazebo's services are under `/world/small_house`, not `/world/home_arena` — e.g.
+  `gz service -s /world/small_house/set_pose …`.
+- **Open question (found 2026-11-25):** after a tip-over and being set upright, AMCL does not
+  relocalize — the next goal "succeeded" 4.8 m from where the robot really was. Whether clearing the
+  tip-over lock should force relocalization is for HEART_DECISIONS; details in `CHANGELOG.md`.
+
+---
+
 ## Next step
 
 **`H3.3` — the outbox proven in Gazebo** on 2026-11-23, with a script anyone can re-run:
