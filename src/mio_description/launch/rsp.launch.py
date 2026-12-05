@@ -29,12 +29,18 @@ def generate_launch_description():
         description='Absolute path to robot xacro file'
     )
 
+    camera_arg = DeclareLaunchArgument(
+        'camera',
+        default_value='true',
+        description='Include the face camera in the robot description'
+    )
+
     use_sim_time = LaunchConfiguration('use_sim_time')
     xacro_path = LaunchConfiguration('xacro_path')
 
     # Process Xacro to produce robot_description XML string (quoted to support spaces in path)
     robot_description = ParameterValue(
-        Command(['xacro "', xacro_path, '"']),
+        Command(['xacro "', xacro_path, '" camera:=', LaunchConfiguration('camera')]),
         value_type=str
     )
 
@@ -52,5 +58,6 @@ def generate_launch_description():
     return LaunchDescription([
         use_sim_time_arg,
         xacro_path_arg,
+        camera_arg,
         node_robot_state_publisher,
     ])
