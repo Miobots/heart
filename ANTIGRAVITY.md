@@ -71,10 +71,11 @@ ctest --test-dir ~/.cache/mio_voice/build
 ~/.cache/mio_voice/build/mio_voice listen
 ```
 
-`H4.0` is built and measured on **one** person's recordings: tuned on half, it wakes on 78 of 82
-clips of the other half and answers 53 correctly, a listed command in about 4 s. **Not done:** the
-false-wake rate is unmeasured, there is no second speaker, nobody has spoken to it through a live
-microphone, and a third of listed requests are still heard wrongly (the vault's `VOICE_EVAL.md`).
+`H4.0` is done for **one** speaker (HEART_DECISIONS 52), measured on that person's recordings:
+tuned on half, it wakes on 78 of 82 clips of the other half and answers 53 correctly, a listed
+command in about 4 s. **Moved to the backlog, not done:** the false-wake rate (do it before `H4.1`),
+a second speaker, a live-microphone session, and the third of listed requests still heard wrongly
+(the vault's `03 Engineering/Backlog/H4.0_VOICE_FOLLOWUPS.md` and `VOICE_EVAL.md`).
 **Two things a change to `mio_voice` must keep (HEART_DECISIONS 51):** a stretch of speech is handed
 on with the 0.4 s the microphone heard before it (`kLeadIn`) — without it the keyword spotter fired
 on 6 recordings in 81 instead of 65, and zeros in front do not do — and `eval` scores a recording

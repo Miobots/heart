@@ -150,14 +150,14 @@ survives the gateway being killed; `H3.3` — `src/mio_gateway/scripts/outbox_pr
 Gazebo across a Brain outage with a goal in flight. **Not started:** telemetry to the app (pose,
 battery, map), speech, and everything after. `mio_bringup` has no launch files yet.
 
-**`H4.0` is built but not finished.** `src/mio_voice` is the offline voice pipeline running
-standalone on a laptop — wake phrase, whisper.cpp, the four stages, a ~1B model as a child process,
-Piper voices — with its tests passing and the whole chain running with the network removed. One
-person has recorded the corpus and it has been tuned on half of it: on the other half it wakes on
-78 of 82 clips and answers 53 of them correctly, a listed command in about 4 s. **Not done:** how
-often it wakes when nobody called it is unmeasured, there is no second speaker, nobody has spoken
-to it through a live microphone, and a third of listed requests are still heard wrongly. See the
-vault's `VOICE_EVAL.md`.
+**`H4.0` is done for one speaker (HEART_DECISIONS 52).** `src/mio_voice` is the offline voice
+pipeline running standalone on a laptop — wake phrase, whisper.cpp, the four stages, a ~1B model as
+a child process, Piper voices — with its tests passing and the whole chain running with the network
+removed. One person has recorded the corpus and it has been tuned on half of it: on the other half
+it wakes on 78 of 82 clips and answers 53 of them correctly, a listed command in about 4 s. **Moved
+to the backlog, not done:** how often it wakes when nobody called it (do this before `H4.1`), a
+second speaker, a live-microphone session, and the third of listed requests still heard wrongly —
+the vault's `03 Engineering/Backlog/H4.0_VOICE_FOLLOWUPS.md` and `VOICE_EVAL.md`.
 
 **Two things a change to `mio_voice` must keep (HEART_DECISIONS 51).** A stretch of speech is handed
 on with the 0.4 s the microphone heard before it (`kLeadIn`): without it the keyword spotter fired
