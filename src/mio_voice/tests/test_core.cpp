@@ -95,6 +95,14 @@ int main() {
   CHECK(wake_length(tables, split_words("and my glasses")) == 0);
   CHECK(wake_length(tables, split_words("hey my friend")) == 0);
   CHECK(wake_length(tables, split_words("i am going out")) == 0);
+  // The spotter wakes it only when the opening words come close to a wake spelling (decision 53).
+  CHECK(wakes(tables, split_words("hey mio stop"), false));         // the words alone are enough
+  CHECK(!wakes(tables, split_words("hey my friend"), false));
+  CHECK(wakes(tables, split_words("hey my friend"), true));          // close, and the spotter agrees
+  CHECK(wakes(tables, split_words("emil go to the living room"), true));
+  CHECK(!wakes(tables, split_words("my dear mr bennett replied"), true));  // VOICE_EVAL 4a
+  CHECK(!wakes(tables, split_words("in my organization"), true));
+  CHECK(!wakes(tables, split_words("my glasses"), true));            // never loosened: "mio" is "my"
 
   // ---- deterministic: a template, no model ----
   Reply r = say("Hey Mio, what is your battery level?");

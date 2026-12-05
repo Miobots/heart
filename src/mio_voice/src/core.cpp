@@ -341,6 +341,10 @@ std::string strip_wake(const Tables& tables, const std::string& normalized, size
   return join(words, wake_length(tables, words, max_edits));
 }
 
+bool wakes(const Tables& tables, const std::vector<std::string>& opening, bool spotted) {
+  return wake_length(tables, opening) > 0 || (spotted && wake_length(tables, opening, 2) > 0);
+}
+
 std::vector<Sighting> search(const World& world, const std::string& normalized) {
   const std::vector<std::string> words = split_words(normalized);
   std::vector<Sighting> rows;

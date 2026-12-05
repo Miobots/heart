@@ -143,6 +143,13 @@ size_t wake_length(const Tables& tables, const std::vector<std::string>& words, 
 /// Removes a leading wake phrase ("hey mio, stop" -> "stop").
 std::string strip_wake(const Tables& tables, const std::string& normalized, size_t max_edits = 0);
 
+/// Whether a stretch of speech is someone calling it (HEART_DECISIONS 53), from the words its
+/// opening transcribes to and whether the keyword spotter fired on it. The opening words alone
+/// wake it when they are a `wake` spelling; the spotter only when they are also within two edits
+/// of one. The spotter alone does not: at the threshold that hears one person's "Hey Mio" it fired
+/// on one stretch of ordinary speech in fourteen, about 30 an hour (VOICE_EVAL 4a, 4b).
+bool wakes(const Tables& tables, const std::vector<std::string>& opening, bool spotted);
+
 /// Lexical search over recent sightings: an alias of the row occurs in the utterance. Most recent
 /// first. Deliberately no vectors — the same reasoning as BRAIN task B3.3.
 std::vector<Sighting> search(const World& world, const std::string& normalized);

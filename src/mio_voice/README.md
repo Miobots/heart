@@ -35,7 +35,7 @@ network. See "Proving it is offline" below.
 | Part | Engine | Where |
 |---|---|---|
 | Speech to text | whisper.cpp v1.9.5, compiled in, CPU only | `Stt` in `src/engines.cpp` |
-| Wake phrase | sherpa-onnx's keyword spotter fires on a stretch of speech (`config/keywords.txt`), **or** its first 2.5 s, transcribed as English, opens with the phrase. Either one wakes it (`--wake both`, the default); `--wake kws` and `--wake stt` use one alone | `spot`, `opens_with_wake` in `src/main.cpp` |
+| Wake phrase | a stretch of speech's first 2.5 s, transcribed as English, opens with a `wake` spelling; **or** sherpa-onnx's keyword spotter fires on it (`config/keywords.txt`) **and** those opening words are within two edits of one (`--wake both`, the default; HEART_DECISIONS 53). The spotter alone no longer wakes it: it fired on ordinary speech about 30 times an hour. `--wake either` is the old rule, `--wake kws` and `--wake stt` use one detector alone | `wakes` in `src/core.cpp`; `spot`, `opening_words` in `src/main.cpp` |
 | End of speech | Silero VAD, through sherpa-onnx | `Vad` |
 | Speech out | Piper voices `ur_PK-fasih-medium` and `en_US-lessac-medium`, on the sherpa-onnx runtime | `Tts` |
 | Language model | a ~1B GGUF model run by llama.cpp's `llama-completion`, **one child process per request** — loads, answers, unloads (HEART_DECISIONS §5) | `LanguageModel` |
@@ -122,7 +122,7 @@ The numbers come from **real recordings**, never from synthetic speech.
 $mio eval --audio corpus/audio/jalal --split test --out results.tsv
 $mio eval --audio corpus/audio/jalal --split test --wake kws    # the same, waking by the spotter
 $mio eval --background household.wav           # false wake-ups per hour on speech with no wake phrase
-./scripts/fetch_background.sh                  # the 3.3 h set it was measured on (VOICE_EVAL 4a), not in git
+./scripts/fetch_background.sh                  # the 3.3 h set it was measured on (VOICE_EVAL 4a, 4b), not in git
 ./scripts/replay.sh a.wav b.wav                # recordings into `listen`, at the speed a microphone gives them
 $mio eval --split test                         # routing and the model on the reference text alone
 $mio eval --reminders corpus/reminders.tsv     # reminder slots from text (measured only)
@@ -147,7 +147,7 @@ about how the pipeline does on people.
 
 Useful switches: `--whisper base|small`, `--audio-ctx N` (the encoder window in 20 ms frames;
 768, which is 15 s, by default — the model's own 30 s is `1500`), `--llm <file.gguf>|none` (`none`
-= the no-model baseline), `--match-threshold X` (0.30 by default), `--wake both|stt|kws`,
+= the no-model baseline), `--match-threshold X` (0.30 by default), `--wake both|either|stt|kws`,
 `--lead-in S` (0.4 by default), `--threads N`.
 
 ## Proving it is offline
@@ -172,8 +172,9 @@ Everything likely to need tuning is a table, not code:
   (`:`) and threshold (`#`). "Mio" alone carries the higher threshold (HEART_DECISIONS 27). The
   "Hey Mio" lines were set on one person's recordings: at the threshold the model's authors use,
   0.15, the spotter fired on 1 clip in 81; at 0.0003 with the boost at 10 it fires on 65, and lower
-  than that gains nothing. **A lower threshold also wakes more often when nobody called** — measure
-  that with `eval --background` before trusting a number here.
+  than that gains nothing. **A lower threshold also wakes more often when nobody called**: alone, at
+  0.0003, about 30 times an hour. That is why a spotter hit now counts only when the opening words
+  agree (`wakes` in `src/core.cpp`) — measure with `eval --background` before trusting a number here.
 - `--match-threshold` — how far from a listed phrase still counts as that phrase.
 
 Tune on the `dev` half and nothing else. What each of these was set to, on what evidence, and what

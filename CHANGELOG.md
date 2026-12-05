@@ -5,6 +5,17 @@ found to be wrong. See `HANDOFF.md` for the current state and the next step.
 
 ---
 
+## 2026-12-06 — The keyword spotter no longer wakes the voice pipeline alone
+
+At threshold 0.0003 the spotter woke it about 30 times an hour on speech that never says "Hey Mio"
+(VOICE_EVAL §4a). A stretch of speech now wakes it when its opening words are a `wake` spelling, or
+when the spotter fires and those words are within two edits of one (`wakes` in `core.cpp`,
+HEART_DECISIONS 53); `--wake either` keeps the old rule. Three more spellings from `dev` ("emu",
+"hey mew", "hemiho"). On the same 3.3 h: 0 false wakes, from 101. On `test`: woken 63 / 82, from 78;
+woken and answered right 44 / 82, from 53. Every number is in the vault's `VOICE_EVAL.md` §4b.
+
+---
+
 ## 2026-12-05 — H4.0 accepted for one speaker; review fixes
 
 `H4.0` is done for one speaker, measured on that person's recordings (HEART_DECISIONS 52). What its

@@ -163,9 +163,14 @@ void print_model(Pipeline& p, const Reply& reply, int spawns_before) {
 
 // ---- the wake phrase ---------------------------------------------------------------------------
 
+/// The words `speech` opens with: its first couple of seconds, transcribed as English.
+std::vector<std::string> opening_words(Pipeline& p, const std::vector<float>& speech) {
+  return split_words(normalize(p.stt().opening(speech)));
+}
+
 /// Whether `speech` opens with the wake phrase, judged on its first couple of seconds.
 bool opens_with_wake(Pipeline& p, const std::vector<float>& speech) {
-  return wake_length(p.tables, split_words(normalize(p.stt().opening(speech)))) > 0;
+  return wake_length(p.tables, opening_words(p, speech)) > 0;
 }
 
 /// What was asked: the transcript, and its text normalised with any wake phrase removed.
@@ -319,8 +324,8 @@ int eval_background(Pipeline& p) {
     }
   }
 
-  // And as `listen` runs by default: each stretch of speech goes to the spotter, then the transcript.
-  int transcript_fired = 0, stretch_spotter_fired = 0, either_fired = 0, segments = 0;
+  // And as `listen` runs by default: each stretch of speech goes to the spotter and the transcript.
+  int transcript_fired = 0, stretch_spotter_fired = 0, either_fired = 0, woke = 0, segments = 0;
   p.vad().reset();
   for (size_t at = 0; at + 1600 <= audio.size(); at += 1600) {
     p.vad().feed(audio.data() + at, 1600);
@@ -328,14 +333,16 @@ int eval_background(Pipeline& p) {
       segments++;
       const bool spotted = spot(p.wake(), *segment).has_value();
       const std::string opening = p.stt().opening(*segment);
-      const bool opened = wake_length(p.tables, split_words(normalize(opening))) > 0;
+      const std::vector<std::string> words = split_words(normalize(opening));
+      const bool opened = wake_length(p.tables, words) > 0, woken = wakes(p.tables, words, spotted);
       if (spotted || opened) {
-        std::printf("  %s fired at %.1f s: \"%s\"\n", spotted && opened ? "both" : spotted ? "spotter" : "transcript",
-                    at / double(kSampleRate), opening.c_str());
+        std::printf("  %s fired at %.1f s%s: \"%s\"\n", spotted && opened ? "both" : spotted ? "spotter" : "transcript",
+                    at / double(kSampleRate), woken ? ", WOKE" : "", opening.c_str());
       }
       stretch_spotter_fired += spotted;
       transcript_fired += opened;
       either_fired += spotted || opened;
+      woke += woken;
     }
   }
 
@@ -347,8 +354,9 @@ int eval_background(Pipeline& p) {
               stretch_spotter_fired / hours);
   std::printf("    speech opens with it (--wake stt):      %d  (%.1f per hour)\n", transcript_fired,
               transcript_fired / hours);
-  std::printf("    either (--wake both, the default):      %d  (%.1f per hour)\n", either_fired,
+  std::printf("    either one (--wake either, before 53):  %d  (%.1f per hour)\n", either_fired,
               either_fired / hours);
+  std::printf("    woken (--wake both, the default):       %d  (%.1f per hour)\n", woke, woke / hours);
   return 0;
 }
 
@@ -388,10 +396,11 @@ int eval(Pipeline& p) {
   const auto manifest = read_tsv(p.options.get("manifest", p.config + "/../corpus/manifest.tsv"), 8);
   const std::string audio_dir = p.options.get("audio"), split = p.options.get("split", "all");
   const bool from_audio = !audio_dir.empty();
-  // As in `listen`: the wake phrase is found by either of two detectors, and only what follows it
-  // is answered. Both are counted on every clip; `--wake stt` or `--wake kws` follows one alone.
+  // As in `listen`: the wake phrase is found by two detectors (wakes(), HEART_DECISIONS 53), and only
+  // what follows it is answered. Both are counted on every clip; `--wake stt` or `--wake kws`
+  // follows one alone, and `--wake either` the rule before 53, where the spotter alone woke it.
   const std::string wake_mode = p.options.get("wake", "both");
-  const bool by_spotter = wake_mode == "kws", by_transcript = wake_mode == "stt";
+  const bool by_spotter = wake_mode == "kws", by_transcript = wake_mode == "stt", by_either = wake_mode == "either";
   LanguageModel* llm = p.llm();
   std::FILE* out = p.options.has("out") ? std::fopen(p.options.get("out").c_str(), "w") : nullptr;
   if (out) std::fprintf(out, "id\tbucket\tlang\twant\tgot\tok\tspotter\ttranscript_wake\theard\treply\n");
@@ -413,7 +422,7 @@ int eval(Pipeline& p) {
   std::map<std::string, std::pair<size_t, size_t>> wer;  // lang -> (errors, reference words)
   std::map<std::string, std::vector<double>> latency;    // stage -> ms from end of speech to reply
   std::vector<double> detect_ms, decode_ms, model_ms, tts_ms;
-  Tally spotter, transcript_wake, either, end_to_end, in_list, false_accept;
+  Tally spotter, transcript_wake, either, woken, end_to_end, in_list, false_accept;
   Tally model_valid, model_right, baseline_right;
   int nothing_retrieved = 0, started_with_nothing = 0, recorded = 0, wanted = 0;
   long model_peak = 0;
@@ -424,7 +433,7 @@ int eval(Pipeline& p) {
     wanted++;
 
     std::string heard_text = text, heard_lang = lang == "en" ? "en" : "ur";
-    bool spotted = false, transcript_woke = false;
+    bool spotted = false, transcript_woke = false, gated = false;
     double stt_ms = 0;
     if (from_audio) {
       const std::string path = audio_dir + "/" + id + ".wav";
@@ -436,7 +445,9 @@ int eval(Pipeline& p) {
       const double hearing_start = now_ms();
       const auto hit = spot(p.wake(), clip);
       spotted = hit.has_value();
-      transcript_woke = opens_with_wake(p, clip);
+      const std::vector<std::string> opening = opening_words(p, clip);
+      transcript_woke = wake_length(p.tables, opening) > 0;
+      gated = wakes(p.tables, opening, spotted);
       // A clip the chosen detector missed would go unanswered live. It is transcribed anyway, as
       // if it had been caught, so that recognition and routing are scored on every clip.
       // Only `--wake kws` cuts the audio where the spotter says the phrase ended. Measured on a
@@ -463,6 +474,7 @@ int eval(Pipeline& p) {
       spotter.add(spotted);
       transcript_wake.add(transcript_woke);
       either.add(spotted || transcript_woke);
+      woken.add(gated);
     }
     recorded++;
 
@@ -483,7 +495,7 @@ int eval(Pipeline& p) {
     const bool right = stage_right && reply.intent == row[5] && (row[6] == "-" || reply.slot == row[6]);
     stage_ok[bucket + " " + lang].add(stage_right);
     intent_ok[bucket + " " + lang].add(right);
-    const bool woke = by_spotter ? spotted : by_transcript ? transcript_woke : spotted || transcript_woke;
+    const bool woke = by_spotter ? spotted : by_transcript ? transcript_woke : by_either ? spotted || transcript_woke : gated;
     if (from_audio) end_to_end.add(right && woke);
 
     const bool closed = row[4] == "deterministic" || row[4] == "grammar";
@@ -541,10 +553,12 @@ int eval(Pipeline& p) {
 
   if (from_audio) {
     std::printf("\n-- wake phrase (every clip starts with it); this run follows the %s --\n",
-                by_spotter ? "keyword spotter" : by_transcript ? "transcript detector" : "either detector");
+                by_spotter ? "keyword spotter" : by_transcript ? "transcript detector"
+                : by_either ? "either detector" : "wake rule of decision 53");
     std::printf("  keyword spotter fired                 %s\n", spotter.str().c_str());
     std::printf("  opening words are the wake phrase     %s\n", transcript_wake.str().c_str());
-    std::printf("  either one fired                      %s\n", either.str().c_str());
+    std::printf("  either one fired (--wake either)      %s\n", either.str().c_str());
+    std::printf("  woken (--wake both, the default)      %s\n", woken.str().c_str());
     std::printf("\n-- word error rate, both sides normalised --\n  %-6s %10s %8s %7s\n", "lang", "ref words", "errors", "WER");
     for (const auto& [lang, counts] : wer) {
       std::printf("  %-6s %10zu %8zu %6.1f%%\n", lang.c_str(), counts.second, counts.first,
@@ -648,24 +662,26 @@ std::optional<std::vector<float>> next_speech(Capture& mic, Vad& vad, double tim
 }
 
 int listen(Pipeline& p) {
-  // --wake both (the default): every stretch of speech is checked by the keyword model and, if
-  //             that says no, by transcribing its first seconds. Either one wakes it.
+  // --wake both (the default): every stretch of speech is checked by the keyword model and by
+  //             transcribing its first seconds, and wakes() decides (HEART_DECISIONS 53).
+  // --wake either: the rule before 53 — either detector alone wakes it.
   // --wake stt: the transcript check alone.
   // --wake kws: the keyword model alone, always on, and the audio is cut where it fired.
   // Whichever it is, only what follows the phrase is answered, the audio never leaves this
   // process, and speech that does not open with the phrase is dropped unprinted.
   const std::string wake_mode = p.options.get("wake", "both");
-  const bool use_spotter = wake_mode == "kws", either = wake_mode == "both";
+  const bool use_spotter = wake_mode == "kws", either = wake_mode == "either", both = wake_mode == "both";
   const std::string play_command = p.options.get("play-cmd", "aplay -q -t raw -f S16_LE -c 1 -r {rate} -");
 
   p.stt();
   p.voice("en");
   p.voice("ur");
   Vad& vad = p.vad();
-  if (use_spotter || either) p.wake();
+  if (use_spotter || either || both) p.wake();
   Capture mic(p.options.get("capture-cmd", "arecord -q -t raw -f S16_LE -r 16000 -c 1 -"));
   std::printf("listening (%s). Say \"Hey Mio\", then a request. Ctrl-C to stop.\n",
-              use_spotter ? "keyword spotter" : either ? "keyword spotter or transcript" : "wake phrase by transcript");
+              use_spotter ? "keyword spotter" : either ? "keyword spotter or transcript"
+              : both ? "transcript, or keyword spotter and transcript agreeing" : "wake phrase by transcript");
   std::fflush(stdout);
 
   bool armed = false, muted = false;  // armed: the wake phrase was said alone, the request follows
@@ -690,7 +706,8 @@ int listen(Pipeline& p) {
     if (need_spotter) {
       if (!speech->empty()) request = plain(p, *speech);
     } else {
-      woke = (either && spot(p.wake(), *speech)) || opens_with_wake(p, *speech);
+      woke = either ? spot(p.wake(), *speech) || opens_with_wake(p, *speech)
+                    : wakes(p.tables, opening_words(p, *speech), both && spot(p.wake(), *speech));
       if (!woke && !armed) continue;  // ordinary speech with no wake phrase: dropped, never printed
       if (woke) std::printf("\n[wake]\n");
       request = woke ? after_wake_phrase(p, *speech) : plain(p, *speech);
@@ -752,9 +769,9 @@ int main(int argc, char** argv) {
                "       mio_voice say    --text \"...\" --out file.wav [--lang en|ur]\n"
                "       mio_voice eval   [--manifest file] [--audio dir] [--split dev|test] [--out results.tsv]\n"
                "                        | --background long.wav | --reminders corpus/reminders.tsv\n"
-               "       mio_voice listen [--wake both|kws|stt] [--no-speak]\n"
+               "       mio_voice listen [--wake both|either|kws|stt] [--no-speak]\n"
                "common: --whisper base|small  --audio-ctx N  --llm file.gguf|none  --threads N  --match-threshold X\n"
-               "        --wake both|stt|kws  --lead-in S\n"
+               "        --wake both|either|stt|kws  --lead-in S\n"
                "        --home DIR  --config DIR      (see README.md)\n");
   return command.empty() ? 1 : 2;
 }
