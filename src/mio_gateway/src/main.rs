@@ -17,7 +17,11 @@ use rclrs::*;
 use ros_env::diagnostic_msgs::msg::{DiagnosticArray, DiagnosticStatus};
 use ros_env::geometry_msgs::msg::PoseWithCovarianceStamped;
 use ros_env::nav2_msgs::action::{NavigateToPose, NavigateToPose_Goal};
+use ros_env::rcl_interfaces::msg::{Parameter, ParameterType, ParameterValue};
+use ros_env::rcl_interfaces::srv::{SetParameters, SetParameters_Request};
+use ros_env::sensor_msgs::msg::BatteryState;
 use ros_env::std_msgs::msg::String as Text;
+use ros_env::std_srvs::srv::{Trigger, Trigger_Request};
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
@@ -51,6 +55,29 @@ enum FromRobot {
     },
     Pose(Pose),
     Fault(Option<String>),
+    DockingReady(bool),
+    PatrolReady(bool),
+    Battery {
+        percentage: f64,
+        voltage: f64,
+        charging: bool,
+    },
+    DockState(String),
+    DockingDiag {
+        message: String,
+        last_failure: String,
+    },
+    DockAnswered {
+        corr_id: String,
+        ok: bool,
+        message: String,
+    },
+    PatrolState(String),
+    PatrolAnswered {
+        corr_id: String,
+        ok: bool,
+        message: String,
+    },
 }
 
 /// What the robot half remembers between callbacks.
@@ -60,6 +87,8 @@ struct Watch {
     fault: Option<Option<String>>, // what the link was last told
     nav_ready: Option<bool>,
     voice_ready: Option<bool>,
+    docking_ready: Option<bool>,
+    patrol_ready: Option<bool>,
 }
 
 fn now(start: Instant) -> Now {
@@ -261,24 +290,67 @@ fn main() -> Result<(), RclrsError> {
         fault: None,
         nav_ready: None,
         voice_ready: None,
+        docking_ready: None,
+        patrol_ready: None,
     });
 
+    let tx = to_link.clone();
     let _health = worker.create_subscription(
         "/diagnostics",
-        |watch: &mut Watch, report: DiagnosticArray| {
-            let supervisor = |s: &&DiagnosticStatus| s.name == "mio_safety_supervisor";
-            if let Some(status) = report.status.iter().find(supervisor) {
-                watch.heard = Some(Instant::now());
-                watch.reported =
-                    (status.level != DiagnosticStatus::OK).then(|| status.message.clone());
+        move |watch: &mut Watch, report: DiagnosticArray| {
+            for status in &report.status {
+                if status.name == "mio_safety_supervisor" {
+                    watch.heard = Some(Instant::now());
+                    watch.reported =
+                        (status.level != DiagnosticStatus::OK).then(|| status.message.clone());
+                } else if status.name == "mio_docking" {
+                    let value = |key: &str| {
+                        let found = status.values.iter().find(|v| v.key == key);
+                        found.map(|v| v.value.clone()).unwrap_or_default()
+                    };
+                    let _ = tx.send(FromRobot::DockingDiag {
+                        message: status.message.clone(),
+                        last_failure: value("last_failure"),
+                    });
+                }
             }
         },
     )?;
+
+    // mio_docking's nodes: mio_power docks (with its ladder, and on its own at low battery),
+    // mio_patrol walks a route. Their latched states are all the gateway needs to report runs.
+    let latched = || QoSProfile::default().keep_last(1).transient_local();
+    let tx = to_link.clone();
+    let _battery = node.create_subscription("battery_state", move |b: BatteryState| {
+        let charging = b.power_supply_status == BatteryState::POWER_SUPPLY_STATUS_CHARGING
+            || b.power_supply_status == BatteryState::POWER_SUPPLY_STATUS_FULL;
+        let _ = tx.send(FromRobot::Battery {
+            percentage: b.percentage as f64 * 100.0,
+            voltage: b.voltage as f64,
+            charging,
+        });
+    })?;
+    let tx = to_link.clone();
+    let _dock_state =
+        node.create_subscription("/mio/dock/state".qos(latched()), move |m: Text| {
+            let _ = tx.send(FromRobot::DockState(m.data));
+        })?;
+    let tx = to_link.clone();
+    let _patrol_state =
+        node.create_subscription("/mio/patrol/state".qos(latched()), move |m: Text| {
+            let _ = tx.send(FromRobot::PatrolState(m.data));
+        })?;
+    let dock = node.create_client::<Trigger>("/mio/dock")?;
+    let undock = node.create_client::<Trigger>("/mio/undock")?;
+    let patrol_start = node.create_client::<Trigger>("/mio/patrol/start")?;
+    let patrol_stop = node.create_client::<Trigger>("/mio/patrol/stop")?;
+    let patrol_route = node.create_client::<SetParameters>("/mio_patrol/set_parameters")?;
 
     // What the robot says aloud: a reminder due, or the Brain's `voice.speak`. The speaker
     // (`mio_voice`'s `mio_say`) speaks it; the voice counts as there only while one is subscribed.
     let say = node.create_publisher::<Text>("mio/say")?;
     let (tx, client, speaker) = (to_link.clone(), navigate.clone(), say.clone());
+    let (docker, patroller) = (dock.clone(), patrol_start.clone());
     let _watchdog =
         worker.create_timer_repeating(Duration::from_millis(500), move |watch: &mut Watch| {
             let silent = watch.heard.unwrap_or(start).elapsed() > SUPERVISOR_SILENT_AFTER;
@@ -300,6 +372,16 @@ fn main() -> Result<(), RclrsError> {
             if watch.voice_ready != Some(voice) {
                 watch.voice_ready = Some(voice);
                 let _ = tx.send(FromRobot::VoiceReady(voice));
+            }
+            let docking = docker.service_is_ready().unwrap_or(false);
+            if watch.docking_ready != Some(docking) {
+                watch.docking_ready = Some(docking);
+                let _ = tx.send(FromRobot::DockingReady(docking));
+            }
+            let patrol = patroller.service_is_ready().unwrap_or(false);
+            if watch.patrol_ready != Some(patrol) {
+                watch.patrol_ready = Some(patrol);
+                let _ = tx.send(FromRobot::PatrolReady(patrol));
             }
         })?;
 
@@ -384,6 +466,49 @@ fn main() -> Result<(), RclrsError> {
                         let _ = cancellation.cancel().await;
                     }
                 }
+                // Each call runs on its own, so a service that never answers holds up nothing
+                // else; the session refuses the command after ANSWER_WITHIN.
+                Robot::Dock { ref corr_id } | Robot::Undock { ref corr_id } => {
+                    let service = if matches!(command, Robot::Dock { .. }) {
+                        dock.clone()
+                    } else {
+                        undock.clone()
+                    };
+                    let (tx, corr_id) = (tx.clone(), corr_id.clone());
+                    let _call = commands.run(async move {
+                        let (ok, message) = trigger(&service).await;
+                        let _ = tx.send(FromRobot::DockAnswered {
+                            corr_id,
+                            ok,
+                            message,
+                        });
+                    });
+                }
+                Robot::Patrol { corr_id, route } => {
+                    let (start, stop, set) = (
+                        patrol_start.clone(),
+                        patrol_stop.clone(),
+                        patrol_route.clone(),
+                    );
+                    let tx = tx.clone();
+                    let _call = commands.run(async move {
+                        // Whatever is running ends first: a second start replaces it (protocol #29).
+                        trigger(&stop).await;
+                        let (ok, message) = match set_route(&set, route).await {
+                            Err(why) => (false, why),
+                            Ok(()) => trigger(&start).await,
+                        };
+                        let _ = tx.send(FromRobot::PatrolAnswered {
+                            corr_id,
+                            ok,
+                            message,
+                        });
+                    });
+                }
+                Robot::StopPatrol => {
+                    let stop = patrol_stop.clone();
+                    let _call = commands.run(async move { trigger(&stop).await });
+                }
                 Robot::Say { text } => {
                     log_info!(&say_logger, "saying: \"{text}\"");
                     if let Err(e) = say.publish(Text { data: text }) {
@@ -396,6 +521,49 @@ fn main() -> Result<(), RclrsError> {
 
     executor.spin(SpinOptions::default()).first_error()?;
     Ok(())
+}
+
+/// Calls a std_srvs/Trigger: whether it said yes, and its message.
+async fn trigger(client: &Client<Trigger>) -> (bool, String) {
+    if !client.service_is_ready().unwrap_or(false) {
+        return (false, "service not ready".into());
+    }
+    let Ok(promise) = client.call(&Trigger_Request::default()) else {
+        return (false, "could not call the service".into());
+    };
+    match promise.await {
+        Ok(response) => {
+            let response: ros_env::std_srvs::srv::Trigger_Response = response;
+            (response.success, response.message)
+        }
+        Err(_) => (false, "no answer".into()),
+    }
+}
+
+/// Sets mio_patrol's `route` parameter, the list of place names it walks on its next start.
+async fn set_route(client: &Client<SetParameters>, route: Vec<String>) -> Result<(), String> {
+    let value = ParameterValue {
+        type_: ParameterType::PARAMETER_STRING_ARRAY,
+        string_array_value: route,
+        ..Default::default()
+    };
+    let request = SetParameters_Request {
+        parameters: vec![Parameter {
+            name: "route".into(),
+            value,
+        }],
+    };
+    if !client.service_is_ready().unwrap_or(false) {
+        return Err("patrol not ready".into());
+    }
+    let promise = client.call(&request).map_err(|e| e.to_string())?;
+    let response: ros_env::rcl_interfaces::srv::SetParameters_Response =
+        promise.await.map_err(|_| "no answer".to_string())?;
+    match response.results.first() {
+        Some(result) if result.successful => Ok(()),
+        Some(result) => Err(result.reason.clone()),
+        None => Err("no answer".into()),
+    }
 }
 
 /// What the robot said, as the session hears it.
@@ -417,6 +585,29 @@ fn heard(session: &mut Session, event: FromRobot, now: Now) -> Vec<Out> {
             Vec::new()
         }
         FromRobot::Fault(fault) => session.fault(fault, now),
+        FromRobot::DockingReady(ready) => session.docking_ready(ready, now),
+        FromRobot::PatrolReady(ready) => session.patrol_ready(ready, now),
+        FromRobot::Battery {
+            percentage,
+            voltage,
+            charging,
+        } => session.battery(percentage, voltage, charging, now),
+        FromRobot::DockState(state) => session.dock_state(&state, now),
+        FromRobot::DockingDiag {
+            message,
+            last_failure,
+        } => session.docking_diag(&message, &last_failure, now),
+        FromRobot::DockAnswered {
+            corr_id,
+            ok,
+            message,
+        } => session.dock_answered(&corr_id, ok, &message, now),
+        FromRobot::PatrolState(raw) => session.patrol_state(&raw, now),
+        FromRobot::PatrolAnswered {
+            corr_id,
+            ok,
+            message,
+        } => session.patrol_answered(&corr_id, ok, &message, now),
     }
 }
 
