@@ -10,12 +10,13 @@ find_package(std_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
 find_package(action_msgs REQUIRED)
+find_package(lifecycle_msgs REQUIRED)
 find_package(yaml_cpp_vendor REQUIRED)
 find_package(yaml-cpp REQUIRED)
 find_package(nlohmann_json REQUIRED)
 
 set(MSGS ${nav2_msgs_TARGETS} ${sensor_msgs_TARGETS} ${std_msgs_TARGETS} ${std_srvs_TARGETS}
-         ${diagnostic_msgs_TARGETS} ${action_msgs_TARGETS})
+         ${diagnostic_msgs_TARGETS} ${action_msgs_TARGETS} ${lifecycle_msgs_TARGETS})
 
 # Docking with its failure ladder, and the low-battery return (H6.1/H6.3, SIM.H9).
 add_executable(mio_power src/mio_power.cpp)

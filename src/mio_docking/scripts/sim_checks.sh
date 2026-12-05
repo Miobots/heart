@@ -6,7 +6,7 @@
 # (HANDOFF.md, "The small house").
 #
 #   src/mio_docking/scripts/sim_checks.sh [output dir]
-#   CHECKS="low" src/mio_docking/scripts/sim_checks.sh    # only some: patrol stop dock low blocked
+#   CHECKS="low" src/mio_docking/scripts/sim_checks.sh    # only some: early patrol stop dock low blocked critical
 #
 # Every check prints PASS or FAIL; exits non-zero on any FAIL. Logs stay in the output dir.
 # It needs a quiet machine: with Gazebo below real time the supervisor (rightly) calls a late IMU
@@ -30,7 +30,7 @@ failed=0
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; failed=1; }
 step() { echo; echo "== $(date +%T) $*"; }
-want() { [[ " ${CHECKS:-patrol stop dock low blocked} " == *" $1 "* ]]; }
+want() { [[ " ${CHECKS:-early patrol stop dock low blocked critical} " == *" $1 "* ]]; }
 wait_for() { local t=$1; shift; for ((i = 0; i < t; i++)); do "$@" && return 0; sleep 1; done; return 1; }
 
 pids=()
@@ -81,7 +81,21 @@ step "simulation, Nav2, the supervisor, mio_power and mio_patrol (headless, smal
 start ros2 launch mio_sim sim.launch.py world:=small_house headless:=true camera:=false battery:=80.0 >"$OUT/sim.log" 2>&1
 sleep 8
 start ros2 launch mio_nav navigation.launch.py world:=small_house use_rviz:=false >"$OUT/nav.log" 2>&1
-if wait_for 120 bash -c 'ros2 lifecycle get /docking_server 2>/dev/null | grep -q active && ros2 lifecycle get /bt_navigator 2>/dev/null | grep -q active'
+if want early; then
+step "a patrol asked for before Nav2 is active is refused as navigation_unavailable"
+# bt_navigator's action server answers (and refuses every goal) before it is active: a patrol let
+# through then used to "miss" every place.
+if wait_for 60 bash -c 'ros2 service list 2>/dev/null | grep -q "^/mio/patrol/start$"'; then
+  nav_was=$(ros2 lifecycle get /bt_navigator 2>/dev/null)
+  r=$(call /mio/patrol/start)
+  echo "      bt_navigator: ${nav_was:-no answer}; /mio/patrol/start → $r"
+  if [[ "$r" == *navigation_unavailable* ]]; then pass "refused before Nav2 was active: $r"
+  elif [[ "$r" == "message='running'" ]]; then
+    echo "SKIP  Nav2 was active before the call: nothing shown"; call /mio/patrol/stop >/dev/null
+  else fail "patrol start before Nav2 was active: $r"; fi
+else fail "mio_patrol never offered /mio/patrol/start"; fi
+fi
+if wait_for 120 bash -c 'ros2 lifecycle get /docking_server 2>/dev/null | grep -q "^active" && ros2 lifecycle get /bt_navigator 2>/dev/null | grep -q "^active"'
 then pass "Nav2 and the docking server are up"
 else fail "Nav2 never came up — run again"; exit 1; fi
 echo "      real-time factor: $(timeout 5 gz topic -e -n1 -t /stats | grep -m1 real_time_factor)"
@@ -167,19 +181,47 @@ fi
 
 if want blocked; then
 step "a blocked dock: the ladder runs out and it gives up aloud"
+undock >/dev/null || true
 goto "gym" || true
-timeout 20 ros2 run ros_gz_sim create -name dock_block -x -1.85 -y 0.95 -z 0.25 \
-  -file "$(ros2 pkg prefix mio_sim)/share/mio_sim/models/obstacle_box.sdf" >"$OUT/block.log" 2>&1
+# ros_gz_sim create gives up after a few seconds when Gazebo is slow to list its worlds: try again.
+if ! wait_for 3 bash -c "timeout 30 ros2 run ros_gz_sim create -name dock_block -x -1.85 -y 0.95 -z 0.25 \
+    -file '$(ros2 pkg prefix mio_sim)/share/mio_sim/models/obstacle_box.sdf' >>'$OUT/block.log' 2>&1"; then
+  fail "could not drop the box in front of the dock: $(tail -n 1 "$OUT/block.log")"
+else
 said_before=$(wc -l <"$OUT/say.log")
 dock && fail "docked through a blocked dock?"
 is_dock failed && pass "docking failed after the whole ladder: $(grep -E 'giving up' "$OUT/nav.log" | tail -1 | sed 's/.*giving up/giving up/')" \
   || fail "dock state is $(dock_state), not failed"
 wait_for 10 bash -c "tail -n +$((said_before + 1)) '$OUT/say.log' | grep -q 'help'" \
   && pass "said: \"$(tail -n +$((said_before + 1)) "$OUT/say.log" | grep -m1 help)\"" || fail "no spoken give-up"
-wait_for 10 bash -c "tail -n 3 '$OUT/diagnostics.log' | grep -q DOCK_FAILED" \
+wait_for 10 bash -c "tail -n 3 '$OUT/diagnostics.log' | grep -q 'message: DOCK_FAILED'" \
   && pass "/diagnostics: mio_docking ERROR DOCK_FAILED" || fail "no DOCK_FAILED on /diagnostics"
 last=$(awk '/mio_power.*docking \(asked\)/ {n = NR} END {print n}' "$OUT/nav.log")
 echo "      the ladder: $(tail -n +"$last" "$OUT/nav.log" | grep -c 'Docking failed, will retry') server retries, $(tail -n +"$last" "$OUT/nav.log" | grep -c 'docking failed after') dock_robot calls failed, then the give-up"
+fi
+
+fi
+
+if want critical; then
+step "under 5 % it stops: says so, ERROR BATTERY_CRITICAL, every Nav2 goal cancelled (HEART_DECISIONS 26)"
+undock >/dev/null || true   # a patrol does not start on the dock, and the dock would charge it
+said_before=$(wc -l <"$OUT/say.log")
+echo "      /mio/patrol/start → $(call /mio/patrol/start)"
+wait_for 20 patrol_is running && sleep 5
+ros2 param set /sim_battery level 4.0 >/dev/null
+wait_for 15 bash -c "tail -n +$((said_before + 1)) '$OUT/say.log' | grep -q 'almost empty'" \
+  && pass "said: \"$(tail -n +$((said_before + 1)) "$OUT/say.log" | grep -m1 'almost empty')\" at $(pct) %" \
+  || fail "the shutdown line was never said"
+wait_for 10 bash -c "tail -n 3 '$OUT/diagnostics.log' | grep -q 'message: BATTERY_CRITICAL'" \
+  && pass "/diagnostics: mio_docking ERROR BATTERY_CRITICAL" || fail "no BATTERY_CRITICAL on /diagnostics"
+wait_for 15 patrol_is preempted && pass "patrol ended: $(patrol_state)" || fail "patrol still going: $(patrol_state)"
+sleep 2; read -r ax ay < <(truth); sleep 3; read -r bx by < <(truth)
+moved=$(python3 -c "import math; print(round(math.hypot($bx - $ax, $by - $ay), 3))")
+python3 -c "import sys; sys.exit(0 if $moved < 0.02 else 1)" && pass "standing still (moved $moved m in 3 s)" \
+  || fail "still moving under 5 %: $moved m in 3 s"
+goto kitchen && fail "a new goal under 5 % reached the kitchen" || pass "a new goal under 5 % was cancelled"
+echo "      /mio/dock → $(call /mio/dock)"
+ros2 param set /sim_battery level 80.0 >/dev/null
 
 fi
 echo
