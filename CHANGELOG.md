@@ -5,6 +5,135 @@ found to be wrong. See `HANDOFF.md` for the current state and the next step.
 
 ---
 
+## 2026-12-06 — Dock, battery and patrol: second-review fixes (PR #20)
+
+- **A fault before a goal is accepted no longer leaves it running.** `mio_power` cancels a dock,
+  back-off or undock goal that arrives after the state has moved on (a supervisor fault sets idle
+  while the goal is in flight), cancels the undock on a fault too, forgets cancelled goals and
+  ignores their late results, so one cannot end a docking started after it.
+- **An undock failure is its own failure:** ERROR `UNDOCK_FAILED` with its own `last_failure`, not
+  `DOCK_FAILED` with the previous docking's reason.
+- **Patrol and Nav2 not taking goals.** bt_navigator's action server answers, and refuses every goal,
+  before it is active, so `action_server_is_ready()` let a patrol through that then "missed" every
+  place. `mio_patrol` now asks `/bt_navigator/get_state` every 2 s and refuses to start
+  (`navigation_unavailable: Nav2 is not active`) until it is active; a goal Nav2 refuses ends the
+  patrol `failed`, reason `navigation_unavailable`, instead of skipping places. An ended patrol has a
+  `reason` (asked, docking, fault, cancelled, navigation_unavailable). A supervisor fault ends it
+  `preempted`, reason `fault`, rather than marking the rest missed. It does not start while the
+  supervisor holds the wheels, or while docking, docked or undocking: undock first. Refusing is
+  simpler than undocking by itself, and keeps the undock's failure where it is reported.
+- **5 % (HEART_DECISIONS 26's safe shutdown), as a stop.** Below `shutdown_battery` (5 %), not
+  charging, `mio_power` says "My battery is almost empty. I am stopping here; please put me on my
+  charger.", reports ERROR `BATTERY_CRITICAL`, cancels every Nav2 goal (anyone's, for as long as it
+  stays there) and starts no docking or undocking. It does not power anything off: that is the power
+  board's job, and there is no power board yet.
+- `sim_checks.sh`: `grep -q active` also matched `inactive`; now `^active`. `DOCK_FAILED` also matched
+  `UNDOCK_FAILED`; now `message: DOCK_FAILED`. New checks `early` (a patrol asked for before Nav2 is
+  active) and `critical` (5 %). `blocked` retries dropping the box (`ros_gz_sim create` timed out
+  listing worlds once) and says so if it cannot.
+
+**Measured** (headless small_house, its own ROS domain and Gazebo partition, final build):
+`CHECKS="patrol low"` at real-time factor 1.0: patrol done, nothing missed, 52 s; BATTERY_LOW at
+24.91 % with nothing said; the line at 14.87 %; patrol `preempted`, reason `docking`; docked and
+charging. `CHECKS="early blocked critical"` at real-time factor 0.58: start refused while
+bt_navigator was `inactive [2]`; blocked dock: six server retries over two `dock_robot` calls, then
+the give-up line and `DOCK_FAILED`, 136 s; at 3.99 % the shutdown line, `BATTERY_CRITICAL`, the
+patrol `preempted` (reason `cancelled`), 0.0 m moved in 3 s, a new goal cancelled and `/mio/dock`
+answered "battery critical: not moving".
+
+**Deferred, not implemented:** HEART_DECISIONS 26's "refuse a new long goal below the margin needed
+to reach the dock". Nothing refuses a goal on the battery level yet; the 15 % return cancels it
+instead. It needs an estimate of the energy to reach the dock from the goal, which nothing has.
+
+---
+
+## 2026-12-05 — A dock, a battery, docking with a failure ladder, low-battery return and patrol (sim)
+
+S4's robot side, in simulation (vault `SIM_PLAN.md`: SIM.H5, SIM.H8, H6.1/H6.3, SIM.H9, H9.1). No
+gateway, Brain or protocol change: everything is a ROS interface the gateway can be wired to later.
+
+**The dock (SIM.H8).** `small_house.sdf` has `mio_dock` on the hall's west wall (face at x = −2.35,
+1.7 m clear in front and 0.45 m either side on the saved map): a 0.15 m plate under the LiDAR's
+plane, a black-on-white fiducial placeholder, and a green contact pad. Docked means base_link at
+(−2.15, 0.95), heading −x — `mio_docking/config/docks/small_house.yaml`, the one file the docking
+server and the sim battery both read (`home_arena.yaml` is empty: no dock there).
+
+**The battery (SIM.H5).** `mio_sim sim_battery` (C++) publishes `sensor_msgs/BatteryState` on
+`/battery_state` — the topic the real ADC driver should use, and the one Nav2's docking server reads.
+It drains with distance (0.05 %/m) and time (0.002 %/s) and charges (0.05 %/s, +1.5 A) only while
+base_link is within 8 cm and 20° of the docked pose — measured on Gazebo's ground truth (a
+`PosePublisher` in `mio_gazebo.xacro`, bridged to `/mio_sim/ground_truth`), not on AMCL, so a robot
+that only believes it is docked does not charge. Current is negative while discharging, positive on
+the contacts (0.2 A trickle when full). `sim.launch.py battery:=` sets the start level;
+`ros2 param set /sim_battery level 21.0` sets it during a run; the rates are parameters too.
+
+**Docking (H6.1/H6.3).** Nav2's own docking server (`opennav_docking`, already in the source build
+and already started by `nav2_bringup`), configured in `nav2_params.yaml` (`# mio:`): one dock type
+`mio_dock`, `SimpleChargingDock` on the dock's **known map pose** (`use_external_detection_pose:
+false`) and charging confirmed by **current on `/battery_state`** (`use_battery_status: true`,
+`charging_threshold: 0.1`). `navigation.launch.py` adds the world's dock database. On top,
+`mio_docking mio_power` (C++) runs the failure ladder: (1) the server's three retries from the
+staging pose; (2) back off 1.2 m and 0.4 m to one side and dock again; (3) give up — the give-up
+line on `/mio/say` and `DOCK_FAILED` (ERROR, name `mio_docking`) on `/diagnostics` — and no more
+tries until someone asks again. `/mio/dock` and `/mio/undock` (`std_srvs/Trigger`) start it from
+the command line; `/mio/dock/state` (latched `std_msgs/String`) says idle / docking / backing_off /
+docked / undocking / failed.
+
+**Low battery (SIM.H9).** The thresholds are HEART_DECISIONS 26's, as parameters (the decision
+wins over SIM_PLAN's 20 %): under `warn_battery` (25 %), not charging, `/diagnostics` says
+`BATTERY_LOW` (WARN) and nothing else changes; under `low_battery` (15 %) `mio_power` **cancels**
+every Nav2 goal (cancel, not finish: a goal can be long, and the threshold is the margin to reach the
+dock), says "Excuse me, I need to charge." and docks. Once per discharge: it re-arms above 30 % or on
+charging. It never fights the safety supervisor: no
+docking starts while the supervisor reports a fault, one in progress is cancelled, and a
+low-battery return waits for the fault to clear.
+
+**Patrol (H9.1).** `mio_docking mio_patrol` (C++) drives the `route` parameter (default kitchen →
+dining room → living room) through the named places of the map's regions file — the same file the
+gateway reads — one `NavigateToPose` at a time. `/mio/patrol/start`, `/mio/patrol/stop`
+(`std_srvs/Trigger`); progress on `/mio/patrol/state` (latched JSON: state, index, of, place,
+missed). A place it cannot reach is skipped and listed; docking pre-empts it ("preempted"). No
+schedule yet — the scheduler that fires reminders should start it.
+
+**Measured** (`src/mio_docking/scripts/sim_checks.sh`, headless small_house, its own ROS domain and
+Gazebo partition; the run that passed every check, with other simulations sharing the machine — the
+real-time factor read 0.38 at the start):
+- patrol kitchen → dining room → living room: done, nothing missed, 79 s; the battery 79.98 % →
+  78.96 % over it. Started again and stopped on `/mio/patrol/stop` mid-route: stood still (0.0 m in
+  3 s after).
+- docked from the living room, the kitchen and the bedroom: 42 s, 94 s, 32 s; charging each time
+  (+1.5 A, status CHARGING); base_link really 0.05, 0.08 and 0.04 m from the docked pose (ground
+  truth). The kitchen one was at the edge of the 8 cm contacts — known-pose docking is AMCL-limited.
+  Earlier runs: 0.04–0.06 m, and one first approach stopped short and was saved by the server's
+  retries (before the pad was widened).
+- low battery mid-patrol, re-run alone after the thresholds became decision 26's (`CHECKS=low`; 27 %,
+  drain raised to 0.25 %/s, real-time factor 0.55): `BATTERY_LOW` on `/diagnostics` at 24.99 % with
+  nothing said and the patrol still running; at 14.96 % "Excuse me, I need to charge.", the patrol
+  ended "preempted", and it was docked and charging 142 s after the line (from beyond the dining
+  room, at about half real time). With the earlier 20 % threshold: docked 20 s after the line.
+- a box dropped between the staging pose and the dock: six server retries over two `dock_robot`
+  calls (the back-off re-approach between them), then the give-up line on `/mio/say` and
+  `DOCK_FAILED` on `/diagnostics`, 132 s after the request.
+
+**Found on the way.** (1) A cancel is answered before the goal ends: docking straight after
+cancelling a patrol's goal was refused by Nav2 ("another navigator is processing"). `mio_power` now
+waits for `navigate_to_pose` to report no active goal (up to 10 s) before docking. (2) The docking
+server's own "undock" fails when the robot is not on a dock; `/mio/undock` now answers "not docked"
+instead of reporting a failure. (3) gz-sim's `PosePublisher` publishes the model's pose on `/mio/pose`,
+not `/model/mio/pose`. (4) nlohmann's `items()` on a temporary dangles — the patrol read no places
+until the parsed file was given a name.
+
+**Not done / pending:**
+- **No AprilTag detector.** `ros-lyrical-apriltag-ros` and `-apriltag-detector` are in the ROS apt
+  repo but not installed here (needs `sudo apt install`). Until then the dock is found by its known
+  pose, so docking is only as good as AMCL; the dock's face is a plain placeholder, not a tag.
+- No photo with the give-up (the camera exists; the gateway wiring comes later).
+- Patrol does not undock first: since the second review it refuses to start while docked or
+  undocking ("undock first").
+- The gateway does not yet expose any of this (dock, battery, patrol) on the wire.
+
+---
+
 ## 2026-12-05 — The gateway survives a Nav2 goal it did not send
 
 A Nav2 goal from any other client (`ros2 action send_goal`, RViz's Nav2 Goal, mio_power, mio_patrol)
