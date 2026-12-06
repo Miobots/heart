@@ -24,3 +24,9 @@ tokio = { version = "1", optional = true, features = ["rt", "net", "time", "sync
 tokio-tungstenite = { version = "0.30", optional = true, features = ["rustls-tls-webpki-roots"] }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12", "logging"] }
 webpki-roots = { version = "1", optional = true }
+
+# rclrs 0.8.0 with the rcl_action return codes Lyrical uses (4XXX, not 2XXX). Without it a Nav2
+# goal from any other client stops the executor that holds our action client. What was changed and
+# why: third_party/rclrs-0.8.0-patched/README.md. Drop this when an rclrs release carries the fix.
+[patch.crates-io]
+rclrs = { path = "../../third_party/rclrs-0.8.0-patched" }

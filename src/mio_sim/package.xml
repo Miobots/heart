@@ -8,7 +8,13 @@
 
   <buildtool_depend>ament_cmake</buildtool_depend>
 
+  <depend>rclcpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>yaml_cpp_vendor</depend>
+
   <exec_depend>mio_description</exec_depend>
+  <exec_depend>mio_docking</exec_depend>
   <exec_depend>mio_safety_supervisor</exec_depend>
   <exec_depend>ros_gz_sim</exec_depend>
   <exec_depend>ros_gz_bridge</exec_depend>

@@ -1,0 +1,2 @@
+# home_arena has no dock. An empty database, so the docking server and the sim battery start.
+docks: {}

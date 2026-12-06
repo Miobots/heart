@@ -997,6 +997,49 @@
       <static>true</static>
       <pose>1.05 -1.95 0.366 0 0 0</pose>
     </include>
+    <!-- SIM.H8: Mio's charging dock, on the hall's west wall (face at x = -2.35), facing +x into the
+         hall; 1.7 m clear in front of it and 0.45 m either side on the saved map.
+         The robot is docked when base_link is at (-2.15, 0.95), heading -x (yaw pi): that pose is the
+         dock in mio_docking/config/docks/small_house.yaml, which the docking server and the sim
+         battery both read. Move the model and that file together.
+         The plate is 0.15 m tall, under the LiDAR's plane (0.20 m), so the costmaps never see it and
+         the approach is not refused as a collision; the robot touching it is the real dock's stop.
+         The fiducial is a plain black-on-white placeholder: no AprilTag detector is installed on this
+         machine yet, so the docking server uses the dock's known pose (nav2_params.yaml, docking_server).
+         The green pad is the charging contacts, drawn only (no collision): the sim battery charges
+         while base_link is within contact_radius (8 cm) of the docked pose. Docking on the known
+         pose lands only as well as AMCL knows where the robot is; it was measured stopping ~5 cm
+         short, so the pad is wide. A tag detector should let it shrink. -->
+    <model name="mio_dock">
+      <static>true</static>
+      <pose>-2.33 0.95 0 0 0 0</pose>
+      <link name="link">
+        <collision name="plate">
+          <pose>0 0 0.075 0 0 0</pose>
+          <geometry><box><size>0.04 0.30 0.15</size></box></geometry>
+        </collision>
+        <visual name="plate">
+          <pose>0 0 0.075 0 0 0</pose>
+          <geometry><box><size>0.04 0.30 0.15</size></box></geometry>
+          <material><diffuse>0.15 0.15 0.18 1</diffuse></material>
+        </visual>
+        <visual name="fiducial">
+          <pose>0.021 0 0.09 0 0 0</pose>
+          <geometry><box><size>0.002 0.10 0.10</size></box></geometry>
+          <material><diffuse>1 1 1 1</diffuse><ambient>1 1 1 1</ambient></material>
+        </visual>
+        <visual name="fiducial_centre">
+          <pose>0.0225 0 0.09 0 0 0</pose>
+          <geometry><box><size>0.002 0.06 0.06</size></box></geometry>
+          <material><diffuse>0 0 0 1</diffuse><ambient>0 0 0 1</ambient></material>
+        </visual>
+        <visual name="contacts">
+          <pose>0.18 0 0.001 0 0 0</pose>
+          <geometry><box><size>0.16 0.16 0.002</size></box></geometry>
+          <material><diffuse>0.1 0.7 0.2 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
 
   </world>
 </sdf>
