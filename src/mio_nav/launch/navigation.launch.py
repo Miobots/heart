@@ -10,16 +10,19 @@ with its failure ladder and the low-battery return — and mio_patrol (mio_docki
 server itself is Nav2's, started by nav2_bringup with this world's docks
 (mio_docking/config/docks/<world>.yaml).
 
-With `gateway:=true` it also starts mio_gateway, so the Brain can send the goals:
+With `gateway:=true` it also starts mio_gateway, so the Brain can send the goals, and mio_media's
+mjpeg_server, the live view the Brain grants tickets to (SIM.H7):
     DEV_TOKEN=... BRAIN_URL=ws://<brain>:8080/ws ros2 launch mio_nav navigation.launch.py gateway:=true
+Add view_host:=<the robot's LAN IP> when the Brain runs on this machine: the address the gateway
+reaches it from is then loopback, which a phone cannot dial, and the camera is refused until set.
 """
 import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, SetEnvironmentVariable
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.actions import Node
 from nav2_common.launch import RewrittenYaml
 
@@ -39,6 +42,10 @@ if 'XDG_DATA_DIRS' in os.environ:
         if '/snap/' not in p
     ])
 
+
+# The robot's nodes find each other on this machine only (HEART_DECISIONS 54): anything that can
+# join the ROS graph can call every service on it, and the robot's LAN is shared with phones, TVs and
+# guests. discovery_range:=SUBNET brings back RViz on a laptop, for a session at the bench.
 
 def generate_launch_description():
     pkg_mio_nav = get_package_share_directory('mio_nav')
@@ -77,7 +84,7 @@ def generate_launch_description():
     gateway_arg = DeclareLaunchArgument(
         'gateway',
         default_value='false',
-        description='Also start mio_gateway, which dials the Brain. Needs DEV_TOKEN in the '
+        description='Also start mio_gateway, which dials the Brain, and the keyframes it uploads. Needs DEV_TOKEN in the '
                     'environment, and BRAIN_URL unless the Brain is at ws://127.0.0.1:8080/ws'
     )
     regions_arg = DeclareLaunchArgument(
@@ -100,6 +107,24 @@ def generate_launch_description():
         param_rewrites={'docking_server.ros__parameters.dock_database': docks_file},
         convert_types=True,
     )
+
+    view_host_arg = DeclareLaunchArgument(
+        'view_host',
+        default_value='',
+        description="The robot's LAN IPv4 address, as a phone dials the live view. Empty: the "
+                    'address the gateway reaches the Brain from, unless that is loopback. When set, '
+                    'the stream listens on this address only'
+    )
+    discovery_arg = DeclareLaunchArgument(
+        'discovery_range',
+        default_value='LOCALHOST',
+        description='ROS_AUTOMATIC_DISCOVERY_RANGE for these nodes: LOCALHOST keeps the ROS graph '
+                    'on this machine; SUBNET only for debugging from another machine'
+    )
+    discovery = SetEnvironmentVariable(
+        'ROS_AUTOMATIC_DISCOVERY_RANGE', LaunchConfiguration('discovery_range'))
+
+    view_host = LaunchConfiguration('view_host')
 
     nav2 = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(os.path.join(pkg_nav2_bringup, 'launch', 'bringup_launch.py')),
@@ -130,7 +155,20 @@ def generate_launch_description():
         condition=IfCondition(LaunchConfiguration('gateway')),
         package='mio_gateway',
         executable='mio_gateway',
-        parameters=[{'regions_file': LaunchConfiguration('regions_file')}],
+        parameters=[{
+            'regions_file': LaunchConfiguration('regions_file'),
+            'view_host': view_host,
+        }],
+        output='screen',
+    )
+
+    # The live view: MJPEG on the LAN, only to a ticket the Brain granted through the gateway. It
+    # needs the gateway, so it runs with it, bound to view_host when that is set.
+    stream = Node(
+        condition=IfCondition(LaunchConfiguration('gateway')),
+        package='mio_media',
+        executable='mjpeg_server',
+        parameters=[{'bind_address': PythonExpression(["'", view_host, "' or '0.0.0.0'"])}],
         output='screen',
     )
 
@@ -150,7 +188,18 @@ def generate_launch_description():
         output='screen',
     )
 
+    # Keeps keyframes for the Brain's memory (H7.2); the gateway announces and uploads them.
+    keyframes = Node(
+        condition=IfCondition(LaunchConfiguration('gateway')),
+        package='mio_perception',
+        executable='keyframes',
+        parameters=[{'regions_file': LaunchConfiguration('regions_file'), 'use_sim_time': use_sim_time}],
+        output='screen',
+    )
+
     return LaunchDescription([
+        discovery_arg,
+        discovery,
         world_arg,
         map_arg,
         params_arg,
@@ -159,9 +208,12 @@ def generate_launch_description():
         gateway_arg,
         regions_arg,
         behaviours_arg,
+        view_host_arg,
         nav2,
         power,
         patrol,
         rviz,
         gateway,
+        keyframes,
+        stream,
     ])

@@ -16,6 +16,7 @@
   <depend>sensor_msgs</depend>
   <depend>std_msgs</depend>
   <depend>std_srvs</depend>
+  <depend>mio_msgs</depend>
   <depend>rcl</depend>
   <depend>rcl_action</depend>
   <depend>rcl_yaml_param_parser</depend>

@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>mio_media</name>
+  <version>0.0.0</version>
+  <description>The live view (SIM.H7): serves /camera/image_raw as MJPEG on the LAN, only to a ticket the Brain granted through mio_gateway. C++.</description>
+  <maintainer email="rayyan1106adeel@gmail.com">Jalal Ahmed</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>rclcpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>cv_bridge</depend>
+  <depend>mio_msgs</depend>
+  <depend>libopencv-dev</depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

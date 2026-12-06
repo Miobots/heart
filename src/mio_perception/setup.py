@@ -16,5 +16,5 @@ setup(
     maintainer_email="rayyan1106adeel@gmail.com",
     description="Advisory object detection. Never touches velocity.",
     license="TODO",
-    entry_points={"console_scripts": []},
+    entry_points={"console_scripts": ["keyframes = mio_perception.keyframes:main"]},
 )
