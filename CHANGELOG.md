@@ -21,6 +21,38 @@ passes with the fix.
 
 ---
 
+## 2026-12-06 — The live view, after the second review (SIM.H7, HEART_DECISIONS 54)
+
+A slow loris no longer locks a viewer out: a request has 2.5 s in all, at most 16 connections wait
+to finish asking (a new one evicts the oldest), and they never hold a viewer's slot —
+`stream_proof.sh` runs 24 trickling sockets and still streams. `mio/view/grant` takes a `secret`:
+the stream writes a random key to a 0600 `grant_key_file` at start and refuses a grant without it,
+and the gateway reads it per grant (`view_grant_key_file`). `sim.launch.py` and `navigation.launch.py`
+keep ROS discovery on the machine (`discovery_range`, default `LOCALHOST`). `navigation.launch.py
+gateway:=true` now starts `mjpeg_server` too, with a `view_host` argument; a loopback link address is
+no address for a phone, so grants are refused `no_lan_address` until it is set, and set, the stream
+binds to it. A re-grant extends an open stream; a new session never shows the last one's frame;
+shutdown waits for every connection; a bad `bind_address` says so.
+
+---
+
+## 2026-12-05 — The live view: the camera on the LAN, to a ticket (SIM.H7)
+
+`mio_media`'s `mjpeg_server` (C++) serves `/camera/image_raw` as MJPEG at `GET /view?ticket=…`
+(parameter `port`, default 8081). It answers `401` without a valid, unexpired ticket (compared in
+constant time), at most `max_viewers` streams (default 2) at `max_fps` (default 10), encodes only
+while someone watches, holds one stream per ticket (a new one replaces the old), and closes the
+stream itself at `expires_at`. It refuses a grant while the camera is silent, and ends a stream
+whose pictures stop — the hook for the H7.3 cut-line, which will stop them in hardware. It never
+speaks the protocol: `mio_gateway` takes `view.grant`, hands the ticket over on `mio/view/grant`
+(`mio_msgs/srv/GrantView`, the first interface in `mio_msgs`), and ACKs with
+`stream_url = http://<view_host>:<port>/view` once the stream has it. `view_host` defaults to the
+address the gateway reaches the Brain from; set it when that is not the address the phone can reach.
+The manifest says `camera-view` only while the stream's service is up. `src/mio_media/scripts/
+stream_proof.sh` checks it without Gazebo; `src/mio_gateway/scripts/app_view.ts` plays the app.
+
+---
+
 ## 2026-12-05 — H4.0 accepted for one speaker; review fixes
 
 `H4.0` is done for one speaker, measured on that person's recordings (HEART_DECISIONS 52). What its
