@@ -32,6 +32,15 @@ else does — a goal to Nav2, whose velocities go through the supervisor — and
 publisher of its own. Its token comes from the environment (`DEV_TOKEN`), never from a ROS parameter
 and never from a default in the code (HEART_DECISIONS 49).
 
+**One exception reaches outside the graph: `mio_media`'s `mjpeg_server` opens a LAN listener for the
+live view** (HEART_DECISIONS 54), on teleop's terms — a media path that never moves mass, and every
+viewer carries a Brain-issued ticket. It still never speaks the protocol: the ticket comes only from
+the gateway over `mio/view/grant`, and that service refuses any call without the key the stream
+writes to a 0600 file at start, because anything on the ROS graph can call a service. The robot's
+launch files keep discovery on the machine (`ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`). Its limits are
+stated, not fixed: LAN-only MJPEG over plain HTTP, so the ticket in the URL is readable on an open
+Wi-Fi for its 10 minutes. A second node that listens on the network needs a decision of its own.
+
 **An event is on disk before it is on the wire, and leaves only on the Brain's receipt** (ENVELOPE
 §8, HEART_DECISIONS 50). `session.rs` decides — `Out::Store` before the `Out::Send` of the same
 event, `Out::Forget` on `ACK sys.receipt` — and `outbox.rs` keeps the files. Never trim on send: a
@@ -99,6 +108,7 @@ against pinned commits. Any document saying "Jazzy" is stale.
 | `mio_gateway` | **Rust. Real code.** Talks to Brain, owns the outbox | write |
 | `mio_voice` | Wake word, STT, local model, TTS glue | write the glue, wrap existing libraries |
 | `mio_perception` | Object detection. **Advisory only** | write (Python permitted) |
+| `mio_media` | **C++.** The live view: MJPEG of `/camera/image_raw`, only to a Brain-issued ticket the gateway hands it | write |
 | `mio_msgs` | Interface definitions. No logic at all | definitions only |
 
 **The Rust packages are plain cargo crates, and `./build.sh` builds them** (HEART_DECISIONS 47).
