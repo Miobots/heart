@@ -398,6 +398,10 @@ not care.
   them instead. Do not `git add -f` them.
 - Both Rust packages are built by `./build.sh` through cargo (decisions 47 and 49). Neither carries
   `COLCON_IGNORE` any more, and `ros2_rust` is not needed.
+- `mio_gateway` builds against `third_party/rclrs-0.8.0-patched`, not crates.io rclrs: 0.8.0
+  mis-numbers Lyrical's rcl_action codes, and a Nav2 goal from any other client froze the gateway.
+  Its README says what changed and when to drop it; `src/mio_gateway/scripts/foreign_goal_proof.sh`
+  is the check. The supervisor still uses crates.io rclrs and is not affected.
 - There is a second workspace at `~/ros2_ws` with an older nav2 + slam_toolbox on different
   branches. It is not this build and is not authoritative.
 

@@ -5,6 +5,22 @@ found to be wrong. See `HANDOFF.md` for the current state and the next step.
 
 ---
 
+## 2026-12-05 — The gateway survives a Nav2 goal it did not send
+
+A Nav2 goal from any other client (`ros2 action send_goal`, RViz's Nav2 Goal, mio_power, mio_patrol)
+silenced the gateway's robot side for good: its parameter services stopped answering and the next
+`nav.goto` timed out at the Brain, with nothing logged. **Cause:** rclrs 0.8.0 knows
+`RCL_RET_ACTION_CLIENT_TAKE_FAILED` as 2103; Lyrical returns 4103 (ros2/rcl#1191 moved the action
+codes to 4XXX from Kilted on). The unknown code is not treated as "nothing to take", so it ends the
+wait set that holds the action client. **Fix:** `mio_gateway` uses rclrs 0.8.0 with upstream's
+unreleased fix (ros2-rust/ros2_rust#730), vendored at `third_party/rclrs-0.8.0-patched` through
+`[patch.crates-io]`. The supervisor is not affected — it has no action client or server, and its
+codes (401, 601, 801) always matched. `src/mio_gateway/scripts/foreign_goal_proof.sh` is the
+regression check: it failed on main (parameter service silent, second `nav.goto` not accepted) and
+passes with the fix.
+
+---
+
 ## 2026-12-06 — The live view, after the second review (SIM.H7, HEART_DECISIONS 54)
 
 A slow loris no longer locks a viewer out: a request has 2.5 s in all, at most 16 connections wait
