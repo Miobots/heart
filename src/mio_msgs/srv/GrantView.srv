@@ -1,0 +1,19 @@
+# The live view (SIM.H7): mio_gateway hands the camera stream a ticket the Brain granted in
+# `view.grant`. Only the gateway calls this. The stream serves whoever presents `ticket` until
+# `expires_at_ms`, then closes. Nothing may log `ticket` or `secret`.
+#
+# The key the stream wrote to its 0600 `grant_key_file` at start (HEART_DECISIONS 54). The ROS graph
+# is not a security boundary: anything on it can call this service, so the stream refuses a grant
+# without the key, which only a process running as the robot's user can read.
+string secret
+string ticket
+# The app the Brain granted it to, for the log.
+string app_id
+# Unix epoch milliseconds, wall clock — not ROS time, which is the simulator's in simulation.
+int64 expires_at_ms
+---
+bool accepted
+# Why not, when not: a word the Brain passes on to the app.
+string reason
+# The port the stream is served on, for the gateway's `stream_url`.
+uint16 port

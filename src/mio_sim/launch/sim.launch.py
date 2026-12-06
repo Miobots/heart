@@ -1,7 +1,7 @@
 import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import AppendEnvironmentVariable, DeclareLaunchArgument, IncludeLaunchDescription, ExecuteProcess
+from launch.actions import AppendEnvironmentVariable, DeclareLaunchArgument, IncludeLaunchDescription, ExecuteProcess, SetEnvironmentVariable
 from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
@@ -152,7 +152,18 @@ def generate_launch_description():
     model_path = AppendEnvironmentVariable(
         'GZ_SIM_RESOURCE_PATH', os.path.join(pkg_mio_sim, 'models'))
 
+    # The robot's ROS graph stays on this machine (HEART_DECISIONS 54), as in navigation.launch.py.
+    discovery_arg = DeclareLaunchArgument(
+        'discovery_range',
+        default_value='LOCALHOST',
+        description='ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST, or SUBNET to debug from another machine'
+    )
+    discovery = SetEnvironmentVariable(
+        'ROS_AUTOMATIC_DISCOVERY_RANGE', LaunchConfiguration('discovery_range'))
+
     return LaunchDescription([
+        discovery_arg,
+        discovery,
         model_path,
         world_arg,
         x_arg,
