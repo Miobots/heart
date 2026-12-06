@@ -5,9 +5,9 @@
 //! the difference is noted at the line that follows the Brain. Where this file and a conformance
 //! vector disagree, the vector is the bug report.
 
-use crate::{decode, known_topic, queues_in_outbox};
+use crate::{decode, known_topic, queues_in_outbox, whole};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -36,6 +36,13 @@ pub const FIRED_KEEP_MS: u64 = 4 * 24 * 60 * 60 * 1000;
 /// ponytail: a count, not bytes. Events are a few hundred bytes, so 10 000 is a few MB of card and
 /// days of a robot with no link; pictures get their own byte cap at H7.2 (HEART_DECISIONS 46).
 pub const OUTBOX_MAX: usize = 10_000;
+/// The longest wait between two tries of one picture's upload. The wait doubles from a second.
+pub const UPLOAD_BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// A Brain that answers `404` to this many tries of a confirmed capture never had it.
+pub const UPLOAD_404_GIVE_UP: u32 = 10;
+/// Pictures going up at once. After an outage the backlog drains this many at a time, oldest first,
+/// so the bulk channel never starves the link of the Wi-Fi it shares.
+pub const UPLOADS_IN_FLIGHT: usize = 2;
 
 /// The two clocks every envelope carries (ENVELOPE §7), read by the caller so this stays testable.
 #[derive(Clone, Copy, Debug)]
@@ -94,6 +101,11 @@ pub enum Out {
     /// The robot's schedule changed: write it to disk, so a restart neither forgets a reminder nor
     /// announces one twice. Its shape is what `restore_schedule` reads.
     Schedule(Value),
+    /// PUT this capture's picture to the Brain (B0.7). Its announcement has been confirmed. The
+    /// answer comes back through `uploaded`.
+    Upload(String),
+    /// Delete this capture's picture from disk: the Brain has it, or will never take it.
+    DropPicture(String),
 }
 
 /// One moment of one reminder, as the Brain sent it in `sched.window`.
@@ -193,6 +205,18 @@ pub struct Session {
     outbox: VecDeque<Value>, // events the Brain has not confirmed, oldest first
     schedule: Vec<Occurrence>, // the last sched.window: it replaces, it never merges
     fired: HashMap<String, u64>, // occurrence id -> when it was due, for FIRED_KEEP_MS
+    uploads: HashMap<String, Upload>, // capture id -> its upload's state, while its picture waits
+}
+
+/// One picture waiting to go up.
+#[derive(Clone, Copy, Debug, Default)]
+struct Upload {
+    in_flight: bool,
+    /// Every failed try, for the backoff.
+    tries: u32,
+    /// Only the `404`s: an outage is not the Brain forgetting the capture.
+    not_found: u32,
+    next_at: Duration,
 }
 
 impl Session {
@@ -224,6 +248,7 @@ impl Session {
             outbox: VecDeque::new(),
             schedule: Vec::new(),
             fired: HashMap::new(),
+            uploads: HashMap::new(),
         }
     }
 
@@ -824,6 +849,96 @@ impl Session {
         self.event("cap.manifest", None, manifest, now)
     }
 
+    /// A keyframe `mio_perception` kept (P3.4, HEART_DECISIONS 46): `{capture_id, pose, region_id?,
+    /// image, t_wall_ms}`, the picture already on disk. It becomes an `obs.capture` event stamped
+    /// with the shutter's time, kept in the outbox until the Brain confirms it. Anything the shared
+    /// contract would refuse is refused here, before it is stored.
+    pub fn capture(&mut self, shot: &Value, now: Now) -> Result<Vec<Out>, String> {
+        let mut payload = json!({
+            "capture_id": shot["capture_id"],
+            "pose": shot["pose"],
+            "image": shot["image"],
+        });
+        if let Some(region) = shot["region_id"].as_str() {
+            payload["region_id"] = json!(region);
+        }
+        let shutter = Now {
+            mono: now.mono,
+            wall_ms: whole(Some(&shot["t_wall_ms"])).unwrap_or(now.wall_ms),
+        };
+        let probe = json!({
+            "msg_id": "probe", "corr_id": "probe", "t_mono_ns": "1", "t_wall_ms": shutter.wall_ms,
+            "kind": "EVT", "topic": "obs.capture", "seq": 1, "payload": payload,
+        });
+        if let Err(e) = decode(probe.to_string().as_bytes()) {
+            return Err(format!("{} ({})", e.reason, e.field.unwrap_or("payload")));
+        }
+        Ok(self.event("obs.capture", None, payload, shutter))
+    }
+
+    /// Which waiting pictures to upload now. `on_disk` is every capture id with a picture still on
+    /// the robot. A picture goes up only once its announcement has left the outbox — the Brain's
+    /// receipt is what makes it expect the bytes — one try at a time per picture, with the wait
+    /// doubling after each failure up to UPLOAD_BACKOFF_MAX, and at most UPLOADS_IN_FLIGHT at once,
+    /// oldest (lowest ULID) first.
+    pub fn uploads(&mut self, on_disk: &[String], now: Now) -> Vec<Out> {
+        let disk: HashSet<&str> = on_disk.iter().map(String::as_str).collect();
+        self.uploads.retain(|id, _| disk.contains(id.as_str()));
+        if !self.welcomed {
+            return Vec::new();
+        }
+        let waiting: HashSet<&str> = self
+            .outbox
+            .iter()
+            .filter(|e| e["topic"] == "obs.capture")
+            .filter_map(|e| e["payload"]["capture_id"].as_str())
+            .collect();
+        let mut free =
+            UPLOADS_IN_FLIGHT.saturating_sub(self.uploads.values().filter(|u| u.in_flight).count());
+        let mut ids: Vec<&String> = on_disk
+            .iter()
+            .filter(|id| !waiting.contains(id.as_str()))
+            .collect();
+        ids.sort();
+        let mut out = Vec::new();
+        for id in ids {
+            if free == 0 {
+                break;
+            }
+            let upload = self.uploads.entry(id.clone()).or_default();
+            if upload.in_flight || now.mono < upload.next_at {
+                continue;
+            }
+            upload.in_flight = true;
+            free -= 1;
+            out.push(Out::Upload(id.clone()));
+        }
+        out
+    }
+
+    /// What the Brain answered to a picture's PUT (`None`: no answer at all). `201` and `200` mean
+    /// it has the picture; `409` and `413` mean it never will take these bytes. Either way the
+    /// file goes. Anything else — `401`, a 5xx, a dead link — is tried again later, and the picture
+    /// stays on disk. So is `404`, but not for ever: the picture goes up only after its receipt, so
+    /// a Brain still saying it never heard of it after UPLOAD_404_GIVE_UP tries has lost it.
+    pub fn uploaded(&mut self, capture_id: &str, status: Option<u16>, now: Now) -> Vec<Out> {
+        let not_found = self.uploads.get(capture_id).map_or(0, |u| u.not_found);
+        if matches!(status, Some(200 | 201 | 409 | 413))
+            || (status == Some(404) && not_found + 1 >= UPLOAD_404_GIVE_UP)
+        {
+            self.uploads.remove(capture_id);
+            return vec![Out::DropPicture(capture_id.into())];
+        }
+        if let Some(upload) = self.uploads.get_mut(capture_id) {
+            upload.in_flight = false;
+            let wait = Duration::from_secs(1u64 << upload.tries.min(6)).min(UPLOAD_BACKOFF_MAX);
+            upload.tries += 1;
+            upload.not_found += u32::from(status == Some(404));
+            upload.next_at = now.mono + wait;
+        }
+        Vec::new()
+    }
+
     /// Call about once a second: heartbeat and manifest when they are due, and gives up on a link
     /// that has been silent for three heartbeats.
     pub fn tick(&mut self, now: Now) -> Vec<Out> {
@@ -865,6 +980,58 @@ impl Session {
         }
         out
     }
+}
+
+/// Where the bulk channel PUTs: the Brain's origin, `ws`→`http`, `wss`→`https` (`CaptureUpload`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadTarget {
+    /// `https`: the same TLS the link has. On plain `http` the bearer token crosses the network in
+    /// the clear, exactly as it does in the `ws://` link's `sys.hello` — fine on a home LAN only.
+    pub tls: bool,
+    pub host: String,
+    pub port: u16,
+}
+
+impl UploadTarget {
+    /// `host:port`, for the `Host` header and the connect.
+    pub fn authority(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+}
+
+/// `ws://host:port/path` or `wss://…` → the upload's target. `None` for any other scheme.
+pub fn upload_target(brain_url: &str) -> Option<UploadTarget> {
+    let (tls, rest) = match brain_url.split_once("://")? {
+        ("ws", rest) => (false, rest),
+        ("wss", rest) => (true, rest),
+        _ => return None,
+    };
+    let authority = rest.split(['/', '?']).next().filter(|h| !h.is_empty())?;
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse().ok()?),
+        None => (authority, if tls { 443 } else { 80 }),
+    };
+    Some(UploadTarget {
+        tls,
+        host: host.into(),
+        port,
+    })
+}
+
+/// The head of a picture's PUT. The body that follows is exactly `length` bytes.
+pub fn upload_head(host: &str, capture_id: &str, token: &str, mime: &str, length: u64) -> String {
+    format!(
+        "PUT /v1/captures/{capture_id} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: {mime}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+    )
+}
+
+/// The status code of an HTTP response, from its first line.
+pub fn http_status(response: &[u8]) -> Option<u16> {
+    let line = std::str::from_utf8(response).ok()?.lines().next()?;
+    let mut parts = line.split(' ');
+    parts.next().filter(|v| v.starts_with("HTTP/"))?;
+    parts.next()?.parse().ok()
 }
 
 #[cfg(test)]
@@ -1945,5 +2112,178 @@ mod tests {
         session.connect(at(0));
         assert!(session.tick(at(14_000)).is_empty());
         assert!(matches!(&session.tick(at(15_000))[..], [Out::Close(_)]));
+    }
+
+    fn shot(id: &str) -> Value {
+        json!({
+            "capture_id": id, "pose": [1.5, -1.0, 1.57], "region_id": "living room",
+            "t_wall_ms": WALL - 60_000,
+            "image": { "bytes": 40_000, "mime": "image/jpeg", "sha256": "ab".repeat(32), "width": 640, "height": 480 },
+        })
+    }
+
+    #[test]
+    fn a_kept_keyframe_is_announced_with_the_shutters_time_and_waits_for_its_receipt() {
+        let mut session = welcomed();
+        let outs = session.capture(&shot("01CAP"), at(0)).unwrap();
+        assert!(
+            matches!(&outs[..], [Out::Store(_), Out::Send(_)]),
+            "{outs:?}"
+        );
+        let event = sent(&outs)[0].clone();
+        assert_eq!(event["topic"], "obs.capture");
+        assert_eq!(
+            event["t_wall_ms"],
+            WALL - 60_000,
+            "when the picture was taken, not when sent"
+        );
+        assert_eq!(event["payload"]["region_id"], "living room");
+
+        // The picture does not go up while its announcement is unconfirmed.
+        let disk = vec!["01CAP".to_owned()];
+        assert!(session.uploads(&disk, at(100)).is_empty());
+        session.inbound(&receipt(&[&event["msg_id"]]), at(200));
+        assert_eq!(
+            session.uploads(&disk, at(300)),
+            [Out::Upload("01CAP".into())]
+        );
+        assert!(
+            session.uploads(&disk, at(400)).is_empty(),
+            "one try at a time"
+        );
+
+        // Not yet (a 404, the link gone): tried again, later and later, and the file stays.
+        assert!(session.uploaded("01CAP", Some(404), at(500)).is_empty());
+        assert!(session.uploads(&disk, at(1_000)).is_empty());
+        assert_eq!(session.uploads(&disk, at(1_500)).len(), 1);
+        assert!(session.uploaded("01CAP", None, at(1_600)).is_empty());
+        assert!(session.uploads(&disk, at(3_000)).is_empty());
+        assert_eq!(session.uploads(&disk, at(3_600)).len(), 1);
+
+        // A Brain that keeps saying it never heard of it has lost it: the file goes in the end.
+        let mut lost = welcomed();
+        let disk = vec!["01LOST".to_owned()];
+        let mut dropped = Vec::new();
+        for i in 0..UPLOAD_404_GIVE_UP as u64 {
+            lost.uploads(&disk, at(i * 100_000));
+            dropped = lost.uploaded("01LOST", Some(404), at(i * 100_000 + 1));
+        }
+        assert_eq!(dropped, [Out::DropPicture("01LOST".into())]);
+
+        // Stored: the file goes.
+        assert_eq!(
+            session.uploaded("01CAP", Some(201), at(4_000)),
+            [Out::DropPicture("01CAP".into())]
+        );
+    }
+
+    #[test]
+    fn a_picture_whose_announcement_a_previous_run_left_waits_and_one_with_none_waiting_goes() {
+        let mut first = welcomed();
+        let stored = stored(&first.capture(&shot("01OLD"), at(0)).unwrap());
+        let mut session = Session::new("heart-01", "tok", regions());
+        session.restore(stored);
+        let disk = vec!["01OLD".to_owned(), "01DONE".to_owned()];
+        assert!(
+            session.uploads(&disk, at(0)).is_empty(),
+            "no link, no upload"
+        );
+        let hello = session.connect(at(10));
+        welcome(&mut session, &hello, at(20));
+        assert_eq!(
+            session.uploads(&disk, at(30)),
+            [Out::Upload("01DONE".into())]
+        );
+    }
+
+    #[test]
+    fn after_an_outage_the_backlog_drains_a_few_at_a_time_oldest_first() {
+        let mut session = welcomed();
+        let mut disk: Vec<String> = ["01C", "01A", "01B"].map(String::from).to_vec();
+        assert_eq!(
+            session.uploads(&disk, at(0)),
+            [Out::Upload("01A".into()), Out::Upload("01B".into())]
+        );
+        assert!(session.uploads(&disk, at(10)).is_empty(), "two in flight");
+        session.uploaded("01A", Some(201), at(20));
+        disk.retain(|id| id != "01A");
+        assert_eq!(session.uploads(&disk, at(30)), [Out::Upload("01C".into())]);
+    }
+
+    #[test]
+    fn an_outage_is_not_a_brain_that_forgot_the_capture() {
+        let mut session = welcomed();
+        let disk = vec!["01B".to_owned()];
+        let mut t = 0;
+        for _ in 0..UPLOAD_404_GIVE_UP + 5 {
+            assert_eq!(session.uploads(&disk, at(t)).len(), 1);
+            assert!(session.uploaded("01B", None, at(t + 1)).is_empty());
+            t += 120_000;
+        }
+        session.uploads(&disk, at(t));
+        assert!(
+            session.uploaded("01B", Some(404), at(t + 1)).is_empty(),
+            "one 404 after a long outage keeps the picture"
+        );
+    }
+
+    #[test]
+    fn bytes_the_brain_will_never_take_are_dropped_and_a_malformed_capture_is_refused() {
+        let mut session = welcomed();
+        session.uploads(&["01BAD".to_owned()], at(0));
+        assert_eq!(
+            session.uploaded("01BAD", Some(409), at(10)),
+            [Out::DropPicture("01BAD".into())]
+        );
+        let mut whole_float = shot("01F");
+        whole_float["t_wall_ms"] = json!((WALL - 60_000) as f64);
+        whole_float["image"]["width"] = json!(640.0);
+        let event = sent(&session.capture(&whole_float, at(0)).unwrap())[0].clone();
+        assert_eq!(event["t_wall_ms"], WALL - 60_000, "2.0 is a whole number");
+        let mut bad = shot("01X");
+        bad["image"]["sha256"] = json!("not-a-hash");
+        assert!(session.capture(&bad, at(0)).is_err());
+        assert!(session
+            .capture(&json!({ "capture_id": "01Y" }), at(0))
+            .is_err());
+    }
+
+    #[test]
+    fn the_bulk_channel_goes_to_the_brains_origin_with_the_links_scheme() {
+        let target = |tls, host: &str, port| UploadTarget {
+            tls,
+            host: host.into(),
+            port,
+        };
+        assert_eq!(
+            upload_target("ws://127.0.0.1:8080/ws"),
+            Some(target(false, "127.0.0.1", 8080))
+        );
+        assert_eq!(
+            upload_target("ws://brain.local/ws"),
+            Some(target(false, "brain.local", 80))
+        );
+        assert_eq!(
+            upload_target("wss://brain.example/ws"),
+            Some(target(true, "brain.example", 443))
+        );
+        assert_eq!(
+            upload_target("wss://brain.example:8443"),
+            Some(target(true, "brain.example", 8443))
+        );
+        assert_eq!(
+            upload_target("wss://brain.example/ws").unwrap().authority(),
+            "brain.example:443"
+        );
+        assert_eq!(upload_target("http://brain.example/ws"), None);
+        assert_eq!(upload_target("ws://brain.example:notaport/ws"), None);
+        let head = upload_head("h:1", "01CAP", "tok", "image/jpeg", 42);
+        assert!(head.starts_with("PUT /v1/captures/01CAP HTTP/1.1\r\n"));
+        assert!(
+            head.contains("Authorization: Bearer tok\r\n")
+                && head.ends_with("Content-Length: 42\r\nConnection: close\r\n\r\n")
+        );
+        assert_eq!(http_status(b"HTTP/1.1 201 Created\r\n\r\n"), Some(201));
+        assert_eq!(http_status(b"garbage"), None);
     }
 }
