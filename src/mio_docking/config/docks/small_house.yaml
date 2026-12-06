@@ -1,0 +1,8 @@
+# The docks of small_house, for the docking server (dock_database) and the sim battery's contact zone.
+# pose is where base_link stands when docked, in the map frame: x, y, yaw (facing the dock).
+# Must match the mio_dock model in mio_sim/worlds/small_house.sdf.
+docks:
+  home_dock:
+    type: "mio_dock"
+    frame: map
+    pose: [-2.15, 0.95, 3.14159]

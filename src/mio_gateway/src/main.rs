@@ -8,14 +8,27 @@
 //! The Brain's address and the token come from the environment, under the names the Fake Heart
 //! uses: `BRAIN_URL`, `DEV_TOKEN`, `DEVICE_ID`. The token is not a ROS parameter because anything
 //! on the graph can read those. Events wait on disk for the Brain in the `outbox_dir` parameter,
-//! by default `$XDG_STATE_HOME/mio_gateway/outbox` (H3.2).
+//! by default `$XDG_STATE_HOME/mio_gateway/outbox` (H3.2). Pictures `mio_perception` kept wait in
+//! `capture_dir` until the Brain has them (B0.7, HEART_DECISIONS 46).
+//!
+//! The live view (SIM.H7): the gateway never touches a picture. It hands the ticket of a
+//! `view.grant` to the stream node (`mio_media`) over the `mio/view/grant` service, and tells the
+//! Brain where the stream is: `http://<view_host>:<port>/view`. `view_host` defaults to the address
+//! this robot reaches the Brain from, which is its LAN address when the Brain is on the LAN; when
+//! that is loopback (the Brain on the robot's own machine) a phone could not use it, so grants are
+//! refused with `no_lan_address` until `view_host` is set. Each grant carries the key the stream
+//! node wrote to `view_grant_key_file`, read afresh so a restarted stream is picked up: the
+//! service is open to the whole ROS graph, the file only to this user (HEART_DECISIONS 54).
 
 use futures::{SinkExt, StreamExt};
 use mio_gateway::outbox::Outbox;
-use mio_gateway::session::{Ended, Now, Out, Pose, Robot, Session};
+use mio_gateway::session::{
+    http_status, upload_head, upload_target, Ended, Now, Out, Pose, Robot, Session, UploadTarget,
+};
 use rclrs::*;
 use ros_env::diagnostic_msgs::msg::{DiagnosticArray, DiagnosticStatus};
 use ros_env::geometry_msgs::msg::PoseWithCovarianceStamped;
+use ros_env::mio_msgs::srv::{GrantView, GrantView_Request, GrantView_Response};
 use ros_env::nav2_msgs::action::{NavigateToPose, NavigateToPose_Goal};
 use ros_env::std_msgs::msg::String as Text;
 use std::collections::HashMap;
@@ -23,7 +36,11 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message;
 
 /// The supervisor reports once a second. Three missed and it is treated as failed, not as quiet
@@ -36,6 +53,11 @@ const SUPERVISOR_SILENT: &str = "SAFETY_SUPERVISOR_NO_DATA";
 enum FromRobot {
     NavReady(bool),
     VoiceReady(bool),
+    ViewReady(bool),
+    ViewGranted {
+        corr_id: String,
+        answer: Result<u16, String>,
+    },
     GoalAnswered {
         corr_id: String,
         accepted: bool,
@@ -51,6 +73,13 @@ enum FromRobot {
     },
     Pose(Pose),
     Fault(Option<String>),
+    /// A keyframe `mio_perception` kept, as it published it on `/mio/capture`.
+    Capture(serde_json::Value),
+    /// What the Brain answered to a picture's PUT; `None` if it never answered.
+    Uploaded {
+        capture_id: String,
+        status: Option<u16>,
+    },
 }
 
 /// What the robot half remembers between callbacks.
@@ -60,6 +89,7 @@ struct Watch {
     fault: Option<Option<String>>, // what the link was last told
     nav_ready: Option<bool>,
     voice_ready: Option<bool>,
+    view_ready: Option<bool>,
 }
 
 fn now(start: Instant) -> Now {
@@ -122,6 +152,107 @@ fn save_schedule(state: &serde_json::Value) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
+/// Where kept pictures wait, and how they reach the Brain. Set once at start.
+struct Pictures {
+    dir: PathBuf,
+    target: Option<UploadTarget>,
+    token: String,
+    to_link: UnboundedSender<FromRobot>,
+}
+
+static PICTURES: OnceLock<Pictures> = OnceLock::new();
+
+/// The capture ids with a picture still on the robot.
+fn waiting_pictures() -> Vec<String> {
+    let Some(pictures) = PICTURES.get() else {
+        return Vec::new();
+    };
+    std::fs::read_dir(&pictures.dir)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .filter_map(|name| {
+                    let (id, ext) = name.rsplit_once('.')?;
+                    ["jpg", "png", "webp"].contains(&ext).then(|| id.to_owned())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn picture_file(dir: &std::path::Path, capture_id: &str) -> Option<(PathBuf, &'static str)> {
+    [
+        ("jpg", "image/jpeg"),
+        ("png", "image/png"),
+        ("webp", "image/webp"),
+    ]
+    .into_iter()
+    .map(|(ext, mime)| (dir.join(format!("{capture_id}.{ext}")), mime))
+    .find(|(path, _)| path.exists())
+}
+
+/// One PUT of one picture over the bulk channel, off the link's loop: a picture never holds up a
+/// command (B0.7). `https` when the link is `wss`; the file is streamed, never read whole.
+async fn put_picture(capture_id: &str) -> Option<u16> {
+    let pictures = PICTURES.get()?;
+    let target = pictures.target.as_ref()?;
+    let (path, mime) = picture_file(&pictures.dir, capture_id)?;
+    let exchange = async {
+        let file = tokio::fs::File::open(path).await.ok()?;
+        let length = file.metadata().await.ok()?.len();
+        let head = upload_head(
+            &target.authority(),
+            capture_id,
+            &pictures.token,
+            mime,
+            length,
+        );
+        let tcp = tokio::net::TcpStream::connect((target.host.as_str(), target.port))
+            .await
+            .ok()?;
+        if target.tls {
+            let name = ServerName::try_from(target.host.clone()).ok()?;
+            send_picture(tls().connect(name, tcp).await.ok()?, head, file).await
+        } else {
+            send_picture(tcp, head, file).await
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), exchange)
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn send_picture<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    head: String,
+    mut file: tokio::fs::File,
+) -> Option<u16> {
+    stream.write_all(head.as_bytes()).await.ok()?;
+    tokio::io::copy(&mut file, &mut stream).await.ok()?;
+    stream.flush().await.ok()?;
+    let mut response = Vec::new();
+    // A server that closes without TLS close_notify ends this in an error; what it said still counts.
+    let _ = stream.read_to_end(&mut response).await;
+    http_status(&response)
+}
+
+/// TLS for the bulk channel, trusting the same roots as the link (Mozilla's, via webpki-roots).
+fn tls() -> TlsConnector {
+    static CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
+    CONNECTOR
+        .get_or_init(|| {
+            let roots = RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            };
+            let config = ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            TlsConnector::from(Arc::new(config))
+        })
+        .clone()
+}
+
 /// Keeps the files in step with the session. A disk that fails costs durability, not the link:
 /// the event is still in memory and still sent — less capable, not broken.
 /// ponytail: blocking writes on the link's thread, a few ms each on an SD card; the robot half
@@ -148,6 +279,30 @@ fn keep(outbox: &mut Option<Outbox>, out: &Out, logger: &Logger) {
                 if let Some(Err(e)) = outbox.as_mut().map(|disk| disk.remove(id)) {
                     log_warn!(logger, "could not delete confirmed event {id}: {e}");
                 }
+            }
+        }
+        Out::Upload(capture_id) => {
+            let capture_id = capture_id.clone();
+            tokio::spawn(async move {
+                let status = put_picture(&capture_id).await;
+                if let Some(pictures) = PICTURES.get() {
+                    let _ = pictures
+                        .to_link
+                        .send(FromRobot::Uploaded { capture_id, status });
+                }
+            });
+        }
+        Out::DropPicture(capture_id) => {
+            let file = PICTURES
+                .get()
+                .and_then(|p| picture_file(&p.dir, capture_id));
+            if let Some(Err(e)) = file.map(|(path, _)| std::fs::remove_file(path)) {
+                log_warn!(logger, "could not delete the picture of {capture_id}: {e}");
+            } else {
+                log_info!(
+                    logger,
+                    "picture of {capture_id} is with the Brain: deleted here"
+                );
             }
         }
         Out::Schedule(state) => {
@@ -194,6 +349,21 @@ fn main() -> Result<(), RclrsError> {
         .default(state_path("mio_gateway/schedule.json").into())
         .read_only()?
         .get();
+    let capture_dir: Arc<str> = node
+        .declare_parameter("capture_dir")
+        .default(state_path("mio/captures").into())
+        .read_only()?
+        .get();
+    let view_host: Arc<str> = node
+        .declare_parameter("view_host")
+        .default("".into())
+        .read_only()?
+        .get();
+    let view_key_file: Arc<str> = node
+        .declare_parameter("view_grant_key_file")
+        .default(state_path("mio_media/view_grant.key").into())
+        .read_only()?
+        .get();
     log_info!(
         &logger,
         "dialling {url} as {device_id}, with {} named place(s)",
@@ -202,9 +372,25 @@ fn main() -> Result<(), RclrsError> {
 
     let (to_robot, mut for_robot) = unbounded_channel::<Robot>();
     let (to_link, from_robot) = unbounded_channel::<FromRobot>();
+    let target = upload_target(&url);
+    match &target {
+        None => log_error!(&logger, "pictures cannot be uploaded to {url}: not a ws:// or wss:// address"),
+        Some(t) if !t.tls => log_warn!(
+            &logger,
+            "the link and picture uploads are plain ws/http: the token is readable on this network, use wss:// off the home LAN"
+        ),
+        Some(_) => {}
+    }
+    let _ = PICTURES.set(Pictures {
+        dir: PathBuf::from(&*capture_dir),
+        target,
+        token: token.clone(),
+        to_link: to_link.clone(),
+    });
 
     // ---- the link half ------------------------------------------------------------------------
     let mut session = Session::new(&device_id, &token, places);
+    session.configure_view_host(&view_host);
     // The reminders this robot was holding when it stopped: it fires them with or without a Brain.
     let _ = SCHEDULE_FILE.set(PathBuf::from(&*schedule_file));
     match std::fs::read(&*schedule_file).map(|bytes| serde_json::from_slice(&bytes)) {
@@ -261,6 +447,7 @@ fn main() -> Result<(), RclrsError> {
         fault: None,
         nav_ready: None,
         voice_ready: None,
+        view_ready: None,
     });
 
     let _health = worker.create_subscription(
@@ -278,7 +465,14 @@ fn main() -> Result<(), RclrsError> {
     // What the robot says aloud: a reminder due, or the Brain's `voice.speak`. The speaker
     // (`mio_voice`'s `mio_say`) speaks it; the voice counts as there only while one is subscribed.
     let say = node.create_publisher::<Text>("mio/say")?;
-    let (tx, client, speaker) = (to_link.clone(), navigate.clone(), say.clone());
+    // The camera stream takes tickets here; it counts as up while the service is.
+    let grant = node.create_client::<GrantView>("mio/view/grant")?;
+    let (tx, client, speaker, stream) = (
+        to_link.clone(),
+        navigate.clone(),
+        say.clone(),
+        grant.clone(),
+    );
     let _watchdog =
         worker.create_timer_repeating(Duration::from_millis(500), move |watch: &mut Watch| {
             let silent = watch.heard.unwrap_or(start).elapsed() > SUPERVISOR_SILENT_AFTER;
@@ -301,6 +495,11 @@ fn main() -> Result<(), RclrsError> {
                 watch.voice_ready = Some(voice);
                 let _ = tx.send(FromRobot::VoiceReady(voice));
             }
+            let view = stream.service_is_ready().unwrap_or(false);
+            if watch.view_ready != Some(view) {
+                watch.view_ready = Some(view);
+                let _ = tx.send(FromRobot::ViewReady(view));
+            }
         })?;
 
     // AMCL latches its last estimate, so this is known from the moment the robot is localised.
@@ -315,6 +514,15 @@ fn main() -> Result<(), RclrsError> {
             let _ = tx.send(FromRobot::Pose((p.x, p.y, 2.0 * q.z.atan2(q.w))));
         },
     )?;
+
+    // Keyframes `mio_perception` kept (H7.2): each becomes an `obs.capture`, its picture uploaded
+    // once the Brain confirms it.
+    let tx = to_link.clone();
+    let _captures = node.create_subscription("mio/capture", move |shot: Text| {
+        if let Ok(shot) = serde_json::from_str(&shot.data) {
+            let _ = tx.send(FromRobot::Capture(shot));
+        }
+    })?;
 
     let say_logger = logger.clone();
     let (tx, commands) = (to_link, executor.commands().clone());
@@ -384,6 +592,47 @@ fn main() -> Result<(), RclrsError> {
                         let _ = cancellation.cancel().await;
                     }
                 }
+                Robot::GrantView {
+                    corr_id,
+                    ticket,
+                    app_id,
+                    expires_at,
+                } => {
+                    // Its own task: a stream that dies mid-call must not hold up the next goal.
+                    // The session refuses the grant itself if no answer comes.
+                    let secret = match std::fs::read_to_string(&*view_key_file) {
+                        Ok(key) => key.trim().to_owned(),
+                        Err(e) => {
+                            log_error!(&say_logger, "no grant key at {view_key_file}: {e}");
+                            String::new() // the stream refuses it, and the app hears why
+                        }
+                    };
+                    let request = GrantView_Request {
+                        secret,
+                        ticket,
+                        app_id: app_id.clone(),
+                        expires_at_ms: expires_at as i64,
+                    };
+                    let (tx, logger) = (tx.clone(), say_logger.clone());
+                    let answer = grant.call::<_, GrantView_Response>(&request);
+                    let _view = commands.run(async move {
+                        let answer = match answer {
+                            Err(e) => Err(format!("{e}")),
+                            Ok(promise) => promise.await.map_err(|e| format!("{e}")),
+                        };
+                        let answer = match answer {
+                            Ok(reply) if reply.accepted => Ok(reply.port),
+                            Ok(reply) => Err(reply.reason),
+                            Err(e) => {
+                                log_error!(&logger, "the camera stream did not answer: {e}");
+                                Err("camera_unavailable".into())
+                            }
+                        };
+                        // The app's id, never the ticket.
+                        log_info!(&logger, "view for {app_id}: {answer:?}");
+                        let _ = tx.send(FromRobot::ViewGranted { corr_id, answer });
+                    });
+                }
                 Robot::Say { text } => {
                     log_info!(&say_logger, "saying: \"{text}\"");
                     if let Err(e) = say.publish(Text { data: text }) {
@@ -399,10 +648,12 @@ fn main() -> Result<(), RclrsError> {
 }
 
 /// What the robot said, as the session hears it.
-fn heard(session: &mut Session, event: FromRobot, now: Now) -> Vec<Out> {
+fn heard(session: &mut Session, event: FromRobot, now: Now, logger: &Logger) -> Vec<Out> {
     match event {
         FromRobot::NavReady(ready) => session.nav_ready(ready, now),
         FromRobot::VoiceReady(ready) => session.voice_ready(ready, now),
+        FromRobot::ViewReady(ready) => session.view_ready(ready, now),
+        FromRobot::ViewGranted { corr_id, answer } => session.view_granted(&corr_id, answer, now),
         FromRobot::GoalAnswered { corr_id, accepted } => {
             session.goal_answered(&corr_id, accepted, now)
         }
@@ -417,6 +668,16 @@ fn heard(session: &mut Session, event: FromRobot, now: Now) -> Vec<Out> {
             Vec::new()
         }
         FromRobot::Fault(fault) => session.fault(fault, now),
+        FromRobot::Capture(shot) => session.capture(&shot, now).unwrap_or_else(|e| {
+            log_error!(logger, "a capture the Brain would refuse was dropped: {e}");
+            Vec::new()
+        }),
+        FromRobot::Uploaded { capture_id, status } => {
+            if !matches!(status, Some(200 | 201)) {
+                log_warn!(logger, "upload of {capture_id}: {status:?}");
+            }
+            session.uploaded(&capture_id, status, now)
+        }
     }
 }
 
@@ -448,6 +709,20 @@ async fn link(
         match dialled {
             Err(e) => log_warn!(&logger, "the Brain is not reachable at {url}: {e}"),
             Ok((socket, _)) => {
+                // Where the app will find the stream: configured, or the address this link left
+                // from — the robot's own side of the route to the Brain, worked out per link
+                // because DHCP can move it.
+                let local = match socket.get_ref() {
+                    tokio_tungstenite::MaybeTlsStream::Plain(tcp) => tcp.local_addr().ok(),
+                    _ => None,
+                };
+                if !session.link_from(local.map(|a| a.ip())) {
+                    log_warn!(
+                        &logger,
+                        "no address a phone can reach the live view on (the Brain is reached \
+                         over {local:?}): set view_host to the robot's LAN address"
+                    );
+                }
                 let why = talk(
                     socket,
                     &mut session,
@@ -500,7 +775,7 @@ async fn offline<F: Future>(
         let outs = tokio::select! {
             done = &mut until => return done,
             _ = every_second.tick() => session.clock(now(start)),
-            Some(event) = from_robot.recv() => heard(session, event, now(start)),
+            Some(event) = from_robot.recv() => heard(session, event, now(start), logger),
         };
         for out in outs {
             match out {
@@ -546,9 +821,10 @@ where
             _ = every_second.tick() => {
                 let mut outs = session.clock(now(start));
                 outs.extend(session.tick(now(start)));
+                outs.extend(session.uploads(&waiting_pictures(), now(start)));
                 outs
             }
-            Some(event) = from_robot.recv() => heard(session, event, now(start)),
+            Some(event) = from_robot.recv() => heard(session, event, now(start), logger),
         };
         if session.welcomed() && !welcomed {
             welcomed = true;

@@ -1,6 +1,6 @@
 # Handoff — Heart
 
-**Last updated:** 2026-11-23 (the `H4.0`, `H3.3` and `H3.2` sections under "Next step"; `H2.3`, `H2.4` and `H3.1` as of 2026-11-18; the rest as of 2026-10-01)
+**Last updated:** 2026-12-05 (the dock, battery and patrol section; the `H4.0`, `H3.3` and `H3.2` sections under "Next step"; `H2.3`, `H2.4` and `H3.1` as of 2026-11-18; the rest as of 2026-10-01)
 **Status:** Phase 0.1 and Phase 1 are on `main` — the source build, the URDF, the Gazebo Jetty
 world, the slam_toolbox pipeline and the saved `home_arena` map. The 2026-08-14 note below said
 this work was "committed on `stb/lyrical_source_build`, not pushed"; it merged as PR #1.
@@ -116,6 +116,36 @@ ros2 launch mio_nav navigation.launch.py world:=small_house    # its map and nam
 - **Open question (found 2026-11-25):** after a tip-over and being set upright, AMCL does not
   relocalize — the next goal "succeeded" 4.8 m from where the robot really was. Whether clearing the
   tip-over lock should force relocalization is for HEART_DECISIONS; details in `CHANGELOG.md`.
+
+## Dock, battery, low-battery return and patrol (sim, 2026-12-05)
+
+`small_house` has a charging dock on the hall's west wall, `sim.launch.py` a simulated battery on
+`/battery_state`, and `navigation.launch.py` starts Nav2's docking server (with the world's docks),
+`mio_power` (the docking ladder and the low-battery return) and `mio_patrol`. The ROS interfaces the
+gateway will need:
+
+| Interface | Type | What |
+|---|---|---|
+| `/battery_state` | `sensor_msgs/BatteryState` | level, voltage, current (+ charging) — the real ADC driver's topic too |
+| `/mio/dock`, `/mio/undock` | `std_srvs/Trigger` | dock with the failure ladder / undock |
+| `/mio/dock/state` | `std_msgs/String`, latched | idle, docking, backing_off, docked, undocking, failed |
+| `/mio/patrol/start`, `/mio/patrol/stop` | `std_srvs/Trigger` | the `route` parameter of `/mio_patrol` |
+| `/mio/patrol/state` | `std_msgs/String`, latched JSON | state, index, of, place, missed, reason (when it ended) |
+| `/diagnostics` | name `mio_docking` | OK, WARN `BATTERY_LOW` (< 25 %), ERROR `DOCK_FAILED`, `UNDOCK_FAILED`, `BATTERY_CRITICAL` (< 5 %: it stops) |
+| `/mio/say` | `std_msgs/String` | "Excuse me, I need to charge." (< 15 %, then it docks) and the give-up line |
+| `/dock_robot`, `/undock_robot` | Nav2 actions | the docking server itself, without the ladder |
+
+```bash
+src/mio_docking/scripts/sim_checks.sh [output dir]   # headless; ~10 min; PASS/FAIL per check
+ros2 param set /sim_battery level 14.0               # a low battery on demand (warn 25 %, dock 15 %)
+CHECKS=low src/mio_docking/scripts/sim_checks.sh     # only some checks: early patrol stop dock low blocked
+```
+
+Pending: an AprilTag detector (in the apt repo, not installed — docking uses the dock's known map
+pose meanwhile, so it is only as precise as AMCL), a photo with the give-up, patrol on a schedule,
+the gateway wiring, and HEART_DECISIONS 26's "refuse a new long goal below the margin needed to
+reach the dock" (nothing refuses a goal on the battery level yet; the 5 % stop is a stop, not a
+power-off). Details and the measured runs in `CHANGELOG.md`.
 
 ---
 
@@ -399,6 +429,10 @@ not care.
   them instead. Do not `git add -f` them.
 - Both Rust packages are built by `./build.sh` through cargo (decisions 47 and 49). Neither carries
   `COLCON_IGNORE` any more, and `ros2_rust` is not needed.
+- `mio_gateway` builds against `third_party/rclrs-0.8.0-patched`, not crates.io rclrs: 0.8.0
+  mis-numbers Lyrical's rcl_action codes, and a Nav2 goal from any other client froze the gateway.
+  Its README says what changed and when to drop it; `src/mio_gateway/scripts/foreign_goal_proof.sh`
+  is the check. The supervisor still uses crates.io rclrs and is not affected.
 - There is a second workspace at `~/ros2_ws` with an older nav2 + slam_toolbox on different
   branches. It is not this build and is not authoritative.
 

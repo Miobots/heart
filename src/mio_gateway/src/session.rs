@@ -5,9 +5,9 @@
 //! the difference is noted at the line that follows the Brain. Where this file and a conformance
 //! vector disagree, the vector is the bug report.
 
-use crate::{decode, known_topic, queues_in_outbox};
+use crate::{decode, known_topic, queues_in_outbox, whole};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -36,6 +36,13 @@ pub const FIRED_KEEP_MS: u64 = 4 * 24 * 60 * 60 * 1000;
 /// ponytail: a count, not bytes. Events are a few hundred bytes, so 10 000 is a few MB of card and
 /// days of a robot with no link; pictures get their own byte cap at H7.2 (HEART_DECISIONS 46).
 pub const OUTBOX_MAX: usize = 10_000;
+/// The longest wait between two tries of one picture's upload. The wait doubles from a second.
+pub const UPLOAD_BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// A Brain that answers `404` to this many tries of a confirmed capture never had it.
+pub const UPLOAD_404_GIVE_UP: u32 = 10;
+/// Pictures going up at once. After an outage the backlog drains this many at a time, oldest first,
+/// so the bulk channel never starves the link of the Wi-Fi it shares.
+pub const UPLOADS_IN_FLIGHT: usize = 2;
 
 /// The two clocks every envelope carries (ENVELOPE §7), read by the caller so this stays testable.
 #[derive(Clone, Copy, Debug)]
@@ -63,6 +70,14 @@ pub enum Robot {
     Say {
         text: String,
     },
+    /// Hand the camera stream a ticket the Brain granted (`view.grant`, SIM.H7). The answer comes
+    /// back as `view_granted` on the same `corr_id`. The ticket goes nowhere else, and is never logged.
+    GrantView {
+        corr_id: String,
+        ticket: String,
+        app_id: String,
+        expires_at: u64,
+    },
 }
 
 /// What a step produces.
@@ -86,6 +101,11 @@ pub enum Out {
     /// The robot's schedule changed: write it to disk, so a restart neither forgets a reminder nor
     /// announces one twice. Its shape is what `restore_schedule` reads.
     Schedule(Value),
+    /// PUT this capture's picture to the Brain (B0.7). Its announcement has been confirmed. The
+    /// answer comes back through `uploaded`.
+    Upload(String),
+    /// Delete this capture's picture from disk: the Brain has it, or will never take it.
+    DropPicture(String),
 }
 
 /// One moment of one reminder, as the Brain sent it in `sched.window`.
@@ -176,11 +196,27 @@ pub struct Session {
     fault: Option<String>, // a fault standing on the robot (`TIP_OVER`, ...)
     nav_ready: bool,       // Nav2 is there to take a goal
     voice_ready: bool,     // a speaker is listening on /mio/say
+    view_ready: bool,      // the camera stream is up to take a ticket
+    view_host: String,     // the robot's LAN address, as the app will dial it
+    view_host_set: String, // `view_host` as configured, which wins over the link's own address
+    views: HashMap<String, (String, Duration)>, // view.grant corr_id -> (its key, when asked)
     pose: Option<Pose>,    // the last place the robot reported being
     seen: HashMap<String, (Seen, Duration)>,
     outbox: VecDeque<Value>, // events the Brain has not confirmed, oldest first
     schedule: Vec<Occurrence>, // the last sched.window: it replaces, it never merges
     fired: HashMap<String, u64>, // occurrence id -> when it was due, for FIRED_KEEP_MS
+    uploads: HashMap<String, Upload>, // capture id -> its upload's state, while its picture waits
+}
+
+/// One picture waiting to go up.
+#[derive(Clone, Copy, Debug, Default)]
+struct Upload {
+    in_flight: bool,
+    /// Every failed try, for the backoff.
+    tries: u32,
+    /// Only the `404`s: an outage is not the Brain forgetting the capture.
+    not_found: u32,
+    next_at: Duration,
 }
 
 impl Session {
@@ -203,11 +239,16 @@ impl Session {
             fault: None,
             nav_ready: false,
             voice_ready: false,
+            view_ready: false,
+            view_host: String::new(),
+            view_host_set: String::new(),
+            views: HashMap::new(),
             pose: None,
             seen: HashMap::new(),
             outbox: VecDeque::new(),
             schedule: Vec::new(),
             fired: HashMap::new(),
+            uploads: HashMap::new(),
         }
     }
 
@@ -278,7 +319,7 @@ impl Session {
             "protocol_version": PROTOCOL_VERSION,
             "role": "heart",
             "client_wall_ms": now.wall_ms,
-            "capabilities": ["nav.goto", "nav.cancel", "sched.window"],
+            "capabilities": ["nav.goto", "nav.cancel", "sched.window", "view.grant"],
         });
         let mut hello = self.envelope("CMD", "sys.hello", None, payload, now);
         self.hello = hello["corr_id"].as_str().unwrap_or_default().into();
@@ -563,6 +604,24 @@ impl Session {
                 }
                 _ => refusal("local_voice_unavailable"),
             },
+            // The live view (SIM.H7): the ticket goes to the stream, and the ACK waits for the
+            // stream to have taken it. The shape was checked by `decode`; what is left is time.
+            ("view.grant", _) => match payload["expires_at"].as_f64() {
+                Some(at) if at <= now.wall_ms as f64 => refusal("ticket_expired"),
+                _ if !self.view_ready => refusal("camera_unavailable"),
+                _ if self.view_host.is_empty() => refusal("no_lan_address"),
+                expires_at => {
+                    self.views.insert(corr_id.clone(), (key.clone(), now.mono));
+                    self.seen.insert(key, (Seen::Pending, now.mono));
+                    let field = |name: &str| payload[name].as_str().unwrap_or_default().to_owned();
+                    return vec![Out::Robot(Robot::GrantView {
+                        corr_id,
+                        ticket: field("ticket"),
+                        app_id: field("app_id"),
+                        expires_at: expires_at.unwrap_or_default() as u64,
+                    })];
+                }
+            },
             _ => refusal("unsupported"),
         };
         self.answer(&key, &topic, &corr_id, answer, now)
@@ -692,6 +751,58 @@ impl Session {
         self.publish_manifest(now)
     }
 
+    /// The stream took the ticket and serves on `port`, or refused it and says why.
+    pub fn view_granted(
+        &mut self,
+        corr_id: &str,
+        answer: Result<u16, String>,
+        now: Now,
+    ) -> Vec<Out> {
+        let Some((key, _)) = self.views.remove(corr_id) else {
+            return Vec::new();
+        };
+        let payload = match answer {
+            Ok(port) => {
+                // An IPv6 address goes in brackets in a URL.
+                let host = if self.view_host.contains(':') {
+                    format!("[{}]", self.view_host)
+                } else {
+                    self.view_host.clone()
+                };
+                let stream_url = format!("http://{host}:{port}/view");
+                json!({ "accepted": true, "exec_status": "completed", "stream_url": stream_url })
+            }
+            Err(reason) => refusal(&reason),
+        };
+        self.answer(&key, "view.grant", corr_id, payload, now)
+    }
+
+    /// The address the app reaches the robot's stream on, when set (`view_host`): it then wins
+    /// over whatever `link_from` sees.
+    pub fn configure_view_host(&mut self, host: &str) {
+        self.view_host_set = host.into();
+        self.view_host = host.into();
+    }
+
+    /// A link to the Brain left from `local`. Unless configured, that is the address the app
+    /// reaches the stream on — but not loopback (the Brain on the robot's own machine) or unknown,
+    /// which no phone can dial: grants are then refused with `no_lan_address`. Says whether there
+    /// is an address.
+    pub fn link_from(&mut self, local: Option<std::net::IpAddr>) -> bool {
+        self.view_host = match local {
+            _ if !self.view_host_set.is_empty() => self.view_host_set.clone(),
+            Some(ip) if !ip.is_loopback() && !ip.is_unspecified() => ip.to_string(),
+            _ => String::new(),
+        };
+        !self.view_host.is_empty()
+    }
+
+    /// The camera stream came up, or went away.
+    pub fn view_ready(&mut self, ready: bool, now: Now) -> Vec<Out> {
+        self.view_ready = ready;
+        self.publish_manifest(now)
+    }
+
     /// Nav2 came up, or went away.
     pub fn nav_ready(&mut self, ready: bool, now: Now) -> Vec<Out> {
         self.nav_ready = ready;
@@ -721,6 +832,12 @@ impl Session {
             } else {
                 unavailable("no speaker is running on the robot".into())
             },
+            // LAN only in v1: the app has to be on the robot's network to see the picture.
+            "camera-view": if self.view_ready {
+                json!({ "state": "available", "note": "on the home network only" })
+            } else {
+                unavailable("the camera stream is not running".into())
+            },
             // The robot keeps its own copy of the next 72 h and fires it on its own clock.
             "reminders": json!({ "state": "available" }),
             "robot-health": fault.map_or(json!({ "state": "available" }), unavailable),
@@ -730,6 +847,96 @@ impl Session {
         }
         (self.manifest, self.manifest_at) = (manifest.clone(), now.mono);
         self.event("cap.manifest", None, manifest, now)
+    }
+
+    /// A keyframe `mio_perception` kept (P3.4, HEART_DECISIONS 46): `{capture_id, pose, region_id?,
+    /// image, t_wall_ms}`, the picture already on disk. It becomes an `obs.capture` event stamped
+    /// with the shutter's time, kept in the outbox until the Brain confirms it. Anything the shared
+    /// contract would refuse is refused here, before it is stored.
+    pub fn capture(&mut self, shot: &Value, now: Now) -> Result<Vec<Out>, String> {
+        let mut payload = json!({
+            "capture_id": shot["capture_id"],
+            "pose": shot["pose"],
+            "image": shot["image"],
+        });
+        if let Some(region) = shot["region_id"].as_str() {
+            payload["region_id"] = json!(region);
+        }
+        let shutter = Now {
+            mono: now.mono,
+            wall_ms: whole(Some(&shot["t_wall_ms"])).unwrap_or(now.wall_ms),
+        };
+        let probe = json!({
+            "msg_id": "probe", "corr_id": "probe", "t_mono_ns": "1", "t_wall_ms": shutter.wall_ms,
+            "kind": "EVT", "topic": "obs.capture", "seq": 1, "payload": payload,
+        });
+        if let Err(e) = decode(probe.to_string().as_bytes()) {
+            return Err(format!("{} ({})", e.reason, e.field.unwrap_or("payload")));
+        }
+        Ok(self.event("obs.capture", None, payload, shutter))
+    }
+
+    /// Which waiting pictures to upload now. `on_disk` is every capture id with a picture still on
+    /// the robot. A picture goes up only once its announcement has left the outbox — the Brain's
+    /// receipt is what makes it expect the bytes — one try at a time per picture, with the wait
+    /// doubling after each failure up to UPLOAD_BACKOFF_MAX, and at most UPLOADS_IN_FLIGHT at once,
+    /// oldest (lowest ULID) first.
+    pub fn uploads(&mut self, on_disk: &[String], now: Now) -> Vec<Out> {
+        let disk: HashSet<&str> = on_disk.iter().map(String::as_str).collect();
+        self.uploads.retain(|id, _| disk.contains(id.as_str()));
+        if !self.welcomed {
+            return Vec::new();
+        }
+        let waiting: HashSet<&str> = self
+            .outbox
+            .iter()
+            .filter(|e| e["topic"] == "obs.capture")
+            .filter_map(|e| e["payload"]["capture_id"].as_str())
+            .collect();
+        let mut free =
+            UPLOADS_IN_FLIGHT.saturating_sub(self.uploads.values().filter(|u| u.in_flight).count());
+        let mut ids: Vec<&String> = on_disk
+            .iter()
+            .filter(|id| !waiting.contains(id.as_str()))
+            .collect();
+        ids.sort();
+        let mut out = Vec::new();
+        for id in ids {
+            if free == 0 {
+                break;
+            }
+            let upload = self.uploads.entry(id.clone()).or_default();
+            if upload.in_flight || now.mono < upload.next_at {
+                continue;
+            }
+            upload.in_flight = true;
+            free -= 1;
+            out.push(Out::Upload(id.clone()));
+        }
+        out
+    }
+
+    /// What the Brain answered to a picture's PUT (`None`: no answer at all). `201` and `200` mean
+    /// it has the picture; `409` and `413` mean it never will take these bytes. Either way the
+    /// file goes. Anything else — `401`, a 5xx, a dead link — is tried again later, and the picture
+    /// stays on disk. So is `404`, but not for ever: the picture goes up only after its receipt, so
+    /// a Brain still saying it never heard of it after UPLOAD_404_GIVE_UP tries has lost it.
+    pub fn uploaded(&mut self, capture_id: &str, status: Option<u16>, now: Now) -> Vec<Out> {
+        let not_found = self.uploads.get(capture_id).map_or(0, |u| u.not_found);
+        if matches!(status, Some(200 | 201 | 409 | 413))
+            || (status == Some(404) && not_found + 1 >= UPLOAD_404_GIVE_UP)
+        {
+            self.uploads.remove(capture_id);
+            return vec![Out::DropPicture(capture_id.into())];
+        }
+        if let Some(upload) = self.uploads.get_mut(capture_id) {
+            upload.in_flight = false;
+            let wait = Duration::from_secs(1u64 << upload.tries.min(6)).min(UPLOAD_BACKOFF_MAX);
+            upload.tries += 1;
+            upload.not_found += u32::from(status == Some(404));
+            upload.next_at = now.mono + wait;
+        }
+        Vec::new()
     }
 
     /// Call about once a second: heartbeat and manifest when they are due, and gives up on a link
@@ -749,6 +956,16 @@ impl Session {
             let unanswered = refusal("navigation_unavailable");
             out.extend(self.answer(&goal.key, "nav.goto", &goal.corr_id, unanswered, now));
         }
+        // A stream that never answered: the Brain stops waiting at 5 s, so say no before then.
+        let late: Vec<String> = self
+            .views
+            .iter()
+            .filter(|(_, (_, at))| now.mono.saturating_sub(*at) >= ANSWER_WITHIN)
+            .map(|(corr_id, _)| corr_id.clone())
+            .collect();
+        for corr_id in late {
+            out.extend(self.view_granted(&corr_id, Err("camera_unavailable".into()), now));
+        }
         if self.welcomed && now.mono.saturating_sub(self.heartbeat_at) >= HEARTBEAT_EVERY {
             self.heartbeat_at = now.mono;
             // The Brain's watchdog only counts a heartbeat whose status is one of ok, degraded
@@ -763,6 +980,58 @@ impl Session {
         }
         out
     }
+}
+
+/// Where the bulk channel PUTs: the Brain's origin, `ws`→`http`, `wss`→`https` (`CaptureUpload`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadTarget {
+    /// `https`: the same TLS the link has. On plain `http` the bearer token crosses the network in
+    /// the clear, exactly as it does in the `ws://` link's `sys.hello` — fine on a home LAN only.
+    pub tls: bool,
+    pub host: String,
+    pub port: u16,
+}
+
+impl UploadTarget {
+    /// `host:port`, for the `Host` header and the connect.
+    pub fn authority(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+}
+
+/// `ws://host:port/path` or `wss://…` → the upload's target. `None` for any other scheme.
+pub fn upload_target(brain_url: &str) -> Option<UploadTarget> {
+    let (tls, rest) = match brain_url.split_once("://")? {
+        ("ws", rest) => (false, rest),
+        ("wss", rest) => (true, rest),
+        _ => return None,
+    };
+    let authority = rest.split(['/', '?']).next().filter(|h| !h.is_empty())?;
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse().ok()?),
+        None => (authority, if tls { 443 } else { 80 }),
+    };
+    Some(UploadTarget {
+        tls,
+        host: host.into(),
+        port,
+    })
+}
+
+/// The head of a picture's PUT. The body that follows is exactly `length` bytes.
+pub fn upload_head(host: &str, capture_id: &str, token: &str, mime: &str, length: u64) -> String {
+    format!(
+        "PUT /v1/captures/{capture_id} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: {mime}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+    )
+}
+
+/// The status code of an HTTP response, from its first line.
+pub fn http_status(response: &[u8]) -> Option<u16> {
+    let line = std::str::from_utf8(response).ok()?.lines().next()?;
+    let mut parts = line.split(' ');
+    parts.next().filter(|v| v.starts_with("HTTP/"))?;
+    parts.next()?.parse().ok()
 }
 
 #[cfg(test)]
@@ -1461,6 +1730,154 @@ mod tests {
         assert_eq!(stored(&outs).len(), 1);
     }
 
+    fn grant(corr_id: &str, expires_at: u64) -> Vec<u8> {
+        let ticket = "q3Vb8xN2kLp0RtY7wZ4cHs1mJd6fGe9A";
+        let payload =
+            json!({ "ticket": ticket, "app_id": "synapse-pixel7", "expires_at": expires_at });
+        cmd("view.grant", corr_id, &format!("key-{corr_id}"), payload)
+    }
+
+    #[test]
+    fn a_view_grant_reaches_the_stream_and_the_ack_says_where_it_is_served() {
+        let mut session = welcomed();
+        let manifest = sent(&session.view_ready(true, at(20)));
+        assert_eq!(
+            manifest[0]["payload"]["capabilities"]["camera-view"]["state"],
+            "available"
+        );
+        session.configure_view_host("192.168.1.20");
+
+        let outs = session.inbound(&grant("V1", WALL + 600_000), at(100));
+        assert!(
+            sent(&outs).is_empty(),
+            "no ACK until the stream has the ticket"
+        );
+        assert_eq!(
+            robot(&outs),
+            [Robot::GrantView {
+                corr_id: "V1".into(),
+                ticket: "q3Vb8xN2kLp0RtY7wZ4cHs1mJd6fGe9A".into(),
+                app_id: "synapse-pixel7".into(),
+                expires_at: WALL + 600_000,
+            }]
+        );
+        // A retry while the stream is still answering is not a second grant.
+        assert!(session
+            .inbound(&grant("V1", WALL + 600_000), at(150))
+            .is_empty());
+
+        let acks = sent(&session.view_granted("V1", Ok(8081), at(200)));
+        assert_eq!(acks[0]["kind"], "ACK");
+        assert_eq!(acks[0]["topic"], "view.grant");
+        assert_eq!(acks[0]["corr_id"], "V1");
+        assert_eq!(acks[0]["payload"]["accepted"], true);
+        assert_eq!(
+            acks[0]["payload"]["stream_url"],
+            "http://192.168.1.20:8081/view"
+        );
+        assert!(
+            !acks[0].to_string().contains("q3Vb8x"),
+            "the ticket never echoes back"
+        );
+
+        // A retry after the answer replays it.
+        let replay = sent(&session.inbound(&grant("V1", WALL + 600_000), at(300)));
+        assert_eq!(
+            replay[0]["payload"]["stream_url"],
+            "http://192.168.1.20:8081/view"
+        );
+
+        session.configure_view_host("fe80::1");
+        session.inbound(&grant("V2", WALL + 600_000), at(400));
+        let acks = sent(&session.view_granted("V2", Ok(8081), at(450)));
+        assert_eq!(
+            acks[0]["payload"]["stream_url"],
+            "http://[fe80::1]:8081/view"
+        );
+    }
+
+    #[test]
+    fn a_view_grant_is_refused_when_it_cannot_be_served() {
+        let mut session = welcomed();
+        session.configure_view_host("192.168.1.20");
+        let refused = |outs: &[Out]| sent(outs)[0]["payload"]["reason"].clone();
+
+        // No stream node: refused at once, and the manifest already said so.
+        assert_eq!(
+            refused(&session.inbound(&grant("A", WALL + 600_000), at(100))),
+            "camera_unavailable"
+        );
+
+        session.view_ready(true, at(110));
+        assert_eq!(
+            refused(&session.inbound(&grant("B", WALL + 50), at(100))),
+            "ticket_expired"
+        );
+
+        // The stream said no.
+        session.inbound(&grant("C", WALL + 600_000), at(200));
+        assert_eq!(
+            refused(&session.view_granted("C", Err("no_camera_frames".into()), at(250))),
+            "no_camera_frames"
+        );
+
+        // The stream never answered: refused before the Brain gives up waiting.
+        session.inbound(&grant("D", WALL + 600_000), at(300));
+        assert!(sent(&session.tick(at(1_000)))
+            .iter()
+            .all(|e| e["topic"] != "view.grant"));
+        let late = sent(&session.tick(at(5_300)));
+        let late = on("view.grant", &late);
+        assert_eq!(late[0]["payload"]["reason"], "camera_unavailable");
+        assert!(
+            session.view_granted("D", Ok(8081), at(5_400)).is_empty(),
+            "answered once"
+        );
+
+        // With no address to put in the URL, there is nothing to hand the app — and loopback,
+        // where the Brain runs on the robot's own machine, is no address for a phone.
+        let mut session = welcomed();
+        session.view_ready(true, at(20));
+        assert_eq!(
+            refused(&session.inbound(&grant("E", WALL + 600_000), at(100))),
+            "no_lan_address"
+        );
+        let loopback = "127.0.0.1".parse().ok();
+        assert!(!session.link_from(loopback));
+        assert!(!session.link_from("::1".parse().ok()));
+        assert_eq!(
+            refused(&session.inbound(&grant("E2", WALL + 600_000), at(110))),
+            "no_lan_address"
+        );
+        // Configured, it is used whatever the link left from; otherwise the link's own address.
+        session.configure_view_host("192.168.1.20");
+        assert!(session.link_from(loopback));
+        session.inbound(&grant("E3", WALL + 600_000), at(120));
+        let acks = sent(&session.view_granted("E3", Ok(8081), at(130)));
+        assert_eq!(
+            acks[0]["payload"]["stream_url"],
+            "http://192.168.1.20:8081/view"
+        );
+        session.configure_view_host("");
+        assert!(session.link_from("10.0.0.7".parse().ok()));
+        session.inbound(&grant("E4", WALL + 600_000), at(140));
+        let acks = sent(&session.view_granted("E4", Ok(8081), at(150)));
+        assert_eq!(
+            acks[0]["payload"]["stream_url"],
+            "http://10.0.0.7:8081/view"
+        );
+
+        // Malformed tickets never get this far: the shared decoder refuses them.
+        let short = cmd(
+            "view.grant",
+            "F",
+            "f",
+            json!({ "ticket": "abc123", "app_id": "a", "expires_at": WALL + 600_000 }),
+        );
+        let outs = sent(&session.inbound(&short, at(200)));
+        assert_eq!(outs[0]["kind"], "ERR");
+    }
+
     #[test]
     fn what_is_not_built_is_refused_and_what_is_not_known_is_an_error() {
         let mut session = welcomed();
@@ -1485,6 +1902,21 @@ mod tests {
             sent(&session.inbound(&region, at(150)))[0]["payload"]["reason"],
             "unsupported"
         );
+
+        // Known to the contract, not built yet (protocol #29): refused, never an error.
+        for (topic, payload) in [
+            ("dock.start", json!({})),
+            ("dock.undock", json!({})),
+            (
+                "patrol.start",
+                json!({ "patrol_id": "p1", "waypoints": [{ "region": "kitchen" }] }),
+            ),
+            ("patrol.stop", json!({ "patrol_id": "p1" })),
+        ] {
+            let outs = sent(&session.inbound(&cmd(topic, "N1", topic, payload), at(160)));
+            assert_eq!(outs[0]["kind"], "ACK", "{topic}");
+            assert_eq!(outs[0]["payload"]["reason"], "unsupported", "{topic}");
+        }
 
         let unknown = cmd("nav.teleport", "T1", "t-1", json!({}));
         let outs = sent(&session.inbound(&unknown, at(200)));
@@ -1680,5 +2112,178 @@ mod tests {
         session.connect(at(0));
         assert!(session.tick(at(14_000)).is_empty());
         assert!(matches!(&session.tick(at(15_000))[..], [Out::Close(_)]));
+    }
+
+    fn shot(id: &str) -> Value {
+        json!({
+            "capture_id": id, "pose": [1.5, -1.0, 1.57], "region_id": "living room",
+            "t_wall_ms": WALL - 60_000,
+            "image": { "bytes": 40_000, "mime": "image/jpeg", "sha256": "ab".repeat(32), "width": 640, "height": 480 },
+        })
+    }
+
+    #[test]
+    fn a_kept_keyframe_is_announced_with_the_shutters_time_and_waits_for_its_receipt() {
+        let mut session = welcomed();
+        let outs = session.capture(&shot("01CAP"), at(0)).unwrap();
+        assert!(
+            matches!(&outs[..], [Out::Store(_), Out::Send(_)]),
+            "{outs:?}"
+        );
+        let event = sent(&outs)[0].clone();
+        assert_eq!(event["topic"], "obs.capture");
+        assert_eq!(
+            event["t_wall_ms"],
+            WALL - 60_000,
+            "when the picture was taken, not when sent"
+        );
+        assert_eq!(event["payload"]["region_id"], "living room");
+
+        // The picture does not go up while its announcement is unconfirmed.
+        let disk = vec!["01CAP".to_owned()];
+        assert!(session.uploads(&disk, at(100)).is_empty());
+        session.inbound(&receipt(&[&event["msg_id"]]), at(200));
+        assert_eq!(
+            session.uploads(&disk, at(300)),
+            [Out::Upload("01CAP".into())]
+        );
+        assert!(
+            session.uploads(&disk, at(400)).is_empty(),
+            "one try at a time"
+        );
+
+        // Not yet (a 404, the link gone): tried again, later and later, and the file stays.
+        assert!(session.uploaded("01CAP", Some(404), at(500)).is_empty());
+        assert!(session.uploads(&disk, at(1_000)).is_empty());
+        assert_eq!(session.uploads(&disk, at(1_500)).len(), 1);
+        assert!(session.uploaded("01CAP", None, at(1_600)).is_empty());
+        assert!(session.uploads(&disk, at(3_000)).is_empty());
+        assert_eq!(session.uploads(&disk, at(3_600)).len(), 1);
+
+        // A Brain that keeps saying it never heard of it has lost it: the file goes in the end.
+        let mut lost = welcomed();
+        let disk = vec!["01LOST".to_owned()];
+        let mut dropped = Vec::new();
+        for i in 0..UPLOAD_404_GIVE_UP as u64 {
+            lost.uploads(&disk, at(i * 100_000));
+            dropped = lost.uploaded("01LOST", Some(404), at(i * 100_000 + 1));
+        }
+        assert_eq!(dropped, [Out::DropPicture("01LOST".into())]);
+
+        // Stored: the file goes.
+        assert_eq!(
+            session.uploaded("01CAP", Some(201), at(4_000)),
+            [Out::DropPicture("01CAP".into())]
+        );
+    }
+
+    #[test]
+    fn a_picture_whose_announcement_a_previous_run_left_waits_and_one_with_none_waiting_goes() {
+        let mut first = welcomed();
+        let stored = stored(&first.capture(&shot("01OLD"), at(0)).unwrap());
+        let mut session = Session::new("heart-01", "tok", regions());
+        session.restore(stored);
+        let disk = vec!["01OLD".to_owned(), "01DONE".to_owned()];
+        assert!(
+            session.uploads(&disk, at(0)).is_empty(),
+            "no link, no upload"
+        );
+        let hello = session.connect(at(10));
+        welcome(&mut session, &hello, at(20));
+        assert_eq!(
+            session.uploads(&disk, at(30)),
+            [Out::Upload("01DONE".into())]
+        );
+    }
+
+    #[test]
+    fn after_an_outage_the_backlog_drains_a_few_at_a_time_oldest_first() {
+        let mut session = welcomed();
+        let mut disk: Vec<String> = ["01C", "01A", "01B"].map(String::from).to_vec();
+        assert_eq!(
+            session.uploads(&disk, at(0)),
+            [Out::Upload("01A".into()), Out::Upload("01B".into())]
+        );
+        assert!(session.uploads(&disk, at(10)).is_empty(), "two in flight");
+        session.uploaded("01A", Some(201), at(20));
+        disk.retain(|id| id != "01A");
+        assert_eq!(session.uploads(&disk, at(30)), [Out::Upload("01C".into())]);
+    }
+
+    #[test]
+    fn an_outage_is_not_a_brain_that_forgot_the_capture() {
+        let mut session = welcomed();
+        let disk = vec!["01B".to_owned()];
+        let mut t = 0;
+        for _ in 0..UPLOAD_404_GIVE_UP + 5 {
+            assert_eq!(session.uploads(&disk, at(t)).len(), 1);
+            assert!(session.uploaded("01B", None, at(t + 1)).is_empty());
+            t += 120_000;
+        }
+        session.uploads(&disk, at(t));
+        assert!(
+            session.uploaded("01B", Some(404), at(t + 1)).is_empty(),
+            "one 404 after a long outage keeps the picture"
+        );
+    }
+
+    #[test]
+    fn bytes_the_brain_will_never_take_are_dropped_and_a_malformed_capture_is_refused() {
+        let mut session = welcomed();
+        session.uploads(&["01BAD".to_owned()], at(0));
+        assert_eq!(
+            session.uploaded("01BAD", Some(409), at(10)),
+            [Out::DropPicture("01BAD".into())]
+        );
+        let mut whole_float = shot("01F");
+        whole_float["t_wall_ms"] = json!((WALL - 60_000) as f64);
+        whole_float["image"]["width"] = json!(640.0);
+        let event = sent(&session.capture(&whole_float, at(0)).unwrap())[0].clone();
+        assert_eq!(event["t_wall_ms"], WALL - 60_000, "2.0 is a whole number");
+        let mut bad = shot("01X");
+        bad["image"]["sha256"] = json!("not-a-hash");
+        assert!(session.capture(&bad, at(0)).is_err());
+        assert!(session
+            .capture(&json!({ "capture_id": "01Y" }), at(0))
+            .is_err());
+    }
+
+    #[test]
+    fn the_bulk_channel_goes_to_the_brains_origin_with_the_links_scheme() {
+        let target = |tls, host: &str, port| UploadTarget {
+            tls,
+            host: host.into(),
+            port,
+        };
+        assert_eq!(
+            upload_target("ws://127.0.0.1:8080/ws"),
+            Some(target(false, "127.0.0.1", 8080))
+        );
+        assert_eq!(
+            upload_target("ws://brain.local/ws"),
+            Some(target(false, "brain.local", 80))
+        );
+        assert_eq!(
+            upload_target("wss://brain.example/ws"),
+            Some(target(true, "brain.example", 443))
+        );
+        assert_eq!(
+            upload_target("wss://brain.example:8443"),
+            Some(target(true, "brain.example", 8443))
+        );
+        assert_eq!(
+            upload_target("wss://brain.example/ws").unwrap().authority(),
+            "brain.example:443"
+        );
+        assert_eq!(upload_target("http://brain.example/ws"), None);
+        assert_eq!(upload_target("ws://brain.example:notaport/ws"), None);
+        let head = upload_head("h:1", "01CAP", "tok", "image/jpeg", 42);
+        assert!(head.starts_with("PUT /v1/captures/01CAP HTTP/1.1\r\n"));
+        assert!(
+            head.contains("Authorization: Bearer tok\r\n")
+                && head.ends_with("Content-Length: 42\r\nConnection: close\r\n\r\n")
+        );
+        assert_eq!(http_status(b"HTTP/1.1 201 Created\r\n\r\n"), Some(201));
+        assert_eq!(http_status(b"garbage"), None);
     }
 }

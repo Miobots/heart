@@ -1,10 +1,22 @@
 <?xml version="1.0"?>
 <package format="3">
   <name>mio_docking</name>
-  <version>0.0.0</version>
-  <description>Docking server config and fiducial detection.</description>
+  <version>0.1.0</version>
+  <description>Docking (Nav2's docking server, configured; the failure ladder), the low-battery return and patrol.</description>
   <maintainer email="rayyan1106adeel@gmail.com">Jalal Ahmed</maintainer>
-  <license>TODO</license>
+  <license>MIT</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>rclcpp</depend>
+  <depend>rclcpp_action</depend>
+  <depend>nav2_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>std_srvs</depend>
+  <depend>diagnostic_msgs</depend>
+  <depend>action_msgs</depend>
+  <depend>lifecycle_msgs</depend>
+  <depend>yaml_cpp_vendor</depend>
+  <depend>nlohmann-json-dev</depend>
+  <exec_depend>opennav_docking</exec_depend>
   <export><build_type>ament_cmake</build_type></export>
 </package>

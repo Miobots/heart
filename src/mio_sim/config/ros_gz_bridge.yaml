@@ -62,3 +62,11 @@
   ros_type_name: "sensor_msgs/msg/CameraInfo"
   gz_type_name: "gz.msgs.CameraInfo"
   direction: GZ_TO_ROS
+
+# Ground truth: where the robot really is in the world (PosePublisher in mio_gazebo.xacro, which names the topic after the model). Sim only,
+# for the simulated battery's dock contacts. Not /tf, and nothing that drives reads it.
+- ros_topic_name: "/mio_sim/ground_truth"
+  gz_topic_name: "/mio/pose"
+  ros_type_name: "geometry_msgs/msg/PoseStamped"
+  gz_type_name: "gz.msgs.Pose"
+  direction: GZ_TO_ROS

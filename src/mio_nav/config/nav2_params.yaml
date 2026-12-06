@@ -555,20 +555,25 @@ docking_server:
     dock_approach_timeout: 30.0
     undock_linear_tolerance: 0.05
     undock_angular_tolerance: 0.1
-    max_retries: 3
+    max_retries: 3  # the failure ladder's first rung: three approaches from the staging pose (H6.3)
     base_frame: "base_link"
     fixed_frame: "odom"
     dock_prestaging_tolerance: 0.5
     introspection_mode: "disabled"
+    # mio: dock_database (the world's docks) is added by navigation.launch.py:
+    # mio_docking/config/docks/<world>.yaml. Without it the server runs with no docks.
 
     # Types of docks
-    dock_plugins: ["simple_charging_dock"]
-    simple_charging_dock:
+    dock_plugins: ["mio_dock"]  # mio: our one dock type
+    mio_dock:  # mio
       plugin: "opennav_docking::SimpleChargingDock"
-      docking_threshold: 0.05
+      docking_threshold: 0.03  # mio: by its own estimate; the contacts take 8 cm (sim_battery)
       staging_x_offset: -0.7
-      use_external_detection_pose: true
-      use_battery_status: false # true
+      # mio: no AprilTag detector on this machine yet: the dock's pose is its known pose on the map.
+      use_external_detection_pose: false
+      # mio: docked means current flows — BatteryState.current on /battery_state, positive charging
+      use_battery_status: true
+      charging_threshold: 0.1  # mio: A; above the dock's trickle when full is 0.2 A
       use_stall_detection: false # true
       dock_direction: "forward"
 
@@ -579,14 +584,6 @@ docking_server:
       external_detection_rotation_pitch: -1.57
       external_detection_rotation_yaw: 0.0
       filter_coef: 0.1
-
-    # Dock instances
-    # The following example illustrates configuring dock instances.
-    # docks: ['home_dock']  # Input your docks here
-    # home_dock:
-    #   type: 'simple_charging_dock'
-    #   frame: map
-    #   pose: [0.0, 0.0, 0.0]
 
     controller:
       k_phi: 3.0
