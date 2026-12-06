@@ -26,14 +26,19 @@ wake	wake	-	en	meo
 wake	wake	-	en	miyo
 # How the first speaker's "Hey Mio" actually came out of the recogniser, on the dev half of the
 # corpus only: "Amio" 19 times in 81. Not added, though just as common: "and my", "hey my",
-# "I am" and "Emil" — ordinary speech opens with those, and the keyword model catches most of
-# those clips anyway.
+# "I am" and "Emil" — ordinary speech opens with those. Nor do they wake it when the keyword spotter
+# fires: that needs the opening words within one edit of a spelling here (HEART_DECISIONS 53).
 wake	wake	-	en	amio
 wake	wake	-	en	emio
 wake	wake	-	en	emiu
 wake	wake	-	en	emiyo
 wake	wake	-	en	hey miu
 wake	wake	-	en	a hemio
+# Added 2026-12-06, again from dev only, once the spotter stopped waking it alone. Not added:
+# "Amy" (a name people call each other) and "this is my" (5 dev clips, but ordinary speech).
+# "hemiho" was, and was dropped: it matched no dev clip, and "he might" is within two edits.
+wake	wake	-	en	emu
+wake	wake	-	en	hey mew
 wake	wake	-	ur	ہے میو
 wake	wake	-	ur	ہیمیو
 wake	wake	-	ur	حیمیو

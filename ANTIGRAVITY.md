@@ -73,8 +73,13 @@ ctest --test-dir ~/.cache/mio_voice/build
 ```
 
 `H4.0` is done for **one** speaker (HEART_DECISIONS 52), measured on that person's recordings:
-tuned on half, it wakes on 78 of 82 clips of the other half and answers 53 correctly, a listed
-command in about 4 s. **Moved to the backlog, not done:** the false-wake rate (do it before `H4.1`),
+tuned on half, it wakes on 51 of 82 clips of the other half and answers 37 correctly, a listed
+command in about 3.5 s, and woke on nothing in 3.3 h of narrated speech without the phrase —
+in-sample, since that set chose the rule; at most about 0.9 an hour at 95% (HEART_DECISIONS 53).
+**The keyword spotter never wakes it alone:** the opening words must be a `wake` spelling, or
+within one edit of one of five letters or more when the spotter fires (`wakes` in `core.cpp`; two
+edits let "hey you", "hello my" and "amigo" through); re-run `eval --background` before loosening
+that — and that set chose the rule, so it is not a fresh test. **Moved to the backlog, not done:**
 a second speaker, a live-microphone session, and the third of listed requests still heard wrongly
 (the vault's `03 Engineering/Backlog/H4.0_VOICE_FOLLOWUPS.md` and `VOICE_EVAL.md`).
 **Two things a change to `mio_voice` must keep (HEART_DECISIONS 51):** a stretch of speech is handed

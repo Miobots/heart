@@ -320,9 +320,10 @@ hears nothing unless the stretch it is given starts with a little of the room (`
 
 Still to do, in order of how much it matters:
 
-1. **`mio_voice eval --background <3 hours of household audio>`.** Both wake detectors were
-   loosened to get from 18 to 76. How often that wakes it when nobody called is the number
-   HEART_DECISIONS 27 asks for, and it is not known.
+1. ~~False wakes~~ — done 2026-12-06 (HEART_DECISIONS 53): the spotter alone woke it about 30
+   times an hour; now a spotter hit counts only when the opening words come close to a `wake`
+   spelling (one edit, after the second review). 0 false wakes in 3.3 h of narrated speech — the
+   set the rule was chosen on, so in-sample — at a cost of 78 → 51 woken on `test` (VOICE_EVAL §4b).
 2. **A second speaker**, `scripts/record.sh <name>`, about 20 minutes. Every setting was fitted to
    one voice.
 3. **Check the first speaker's transcripts** against what was actually said — the word-error
