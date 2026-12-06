@@ -327,10 +327,11 @@ int eval_background(Pipeline& p) {
     while (const auto segment = p.vad().pop()) {
       segments++;
       const bool spotted = spot(p.wake(), *segment).has_value();
-      const bool opened = opens_with_wake(p, *segment);
+      const std::string opening = p.stt().opening(*segment);
+      const bool opened = wake_length(p.tables, split_words(normalize(opening))) > 0;
       if (spotted || opened) {
-        std::printf("  %s fired at %.1f s\n", spotted && opened ? "both" : spotted ? "spotter" : "transcript",
-                    at / double(kSampleRate));
+        std::printf("  %s fired at %.1f s: \"%s\"\n", spotted && opened ? "both" : spotted ? "spotter" : "transcript",
+                    at / double(kSampleRate), opening.c_str());
       }
       stretch_spotter_fired += spotted;
       transcript_fired += opened;

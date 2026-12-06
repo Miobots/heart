@@ -122,6 +122,7 @@ The numbers come from **real recordings**, never from synthetic speech.
 $mio eval --audio corpus/audio/jalal --split test --out results.tsv
 $mio eval --audio corpus/audio/jalal --split test --wake kws    # the same, waking by the spotter
 $mio eval --background household.wav           # false wake-ups per hour on speech with no wake phrase
+./scripts/fetch_background.sh                  # the 3.3 h set it was measured on (VOICE_EVAL 4a), not in git
 ./scripts/replay.sh a.wav b.wav                # recordings into `listen`, at the speed a microphone gives them
 $mio eval --split test                         # routing and the model on the reference text alone
 $mio eval --reminders corpus/reminders.tsv     # reminder slots from text (measured only)
