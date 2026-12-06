@@ -28,9 +28,15 @@ use mio_gateway::session::{
 use rclrs::*;
 use ros_env::diagnostic_msgs::msg::{DiagnosticArray, DiagnosticStatus};
 use ros_env::geometry_msgs::msg::PoseWithCovarianceStamped;
+use ros_env::lifecycle_msgs::msg::State;
+use ros_env::lifecycle_msgs::srv::{GetState, GetState_Request, GetState_Response};
 use ros_env::mio_msgs::srv::{GrantView, GrantView_Request, GrantView_Response};
 use ros_env::nav2_msgs::action::{NavigateToPose, NavigateToPose_Goal};
+use ros_env::rcl_interfaces::msg::{Parameter, ParameterType, ParameterValue};
+use ros_env::rcl_interfaces::srv::{SetParameters, SetParameters_Request};
+use ros_env::sensor_msgs::msg::BatteryState;
 use ros_env::std_msgs::msg::String as Text;
+use ros_env::std_srvs::srv::{Trigger, Trigger_Request};
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
@@ -73,6 +79,29 @@ enum FromRobot {
     },
     Pose(Pose),
     Fault(Option<String>),
+    DockingReady(bool),
+    PatrolReady(bool),
+    Battery {
+        percentage: f64,
+        voltage: f64,
+        charging: bool,
+    },
+    DockState(String),
+    DockingDiag {
+        message: String,
+        last_failure: String,
+    },
+    DockAnswered {
+        corr_id: String,
+        ok: bool,
+        message: String,
+    },
+    PatrolState(String),
+    PatrolAnswered {
+        corr_id: String,
+        ok: bool,
+        message: String,
+    },
     /// A keyframe `mio_perception` kept, as it published it on `/mio/capture`.
     Capture(serde_json::Value),
     /// What the Brain answered to a picture's PUT; `None` if it never answered.
@@ -87,8 +116,8 @@ struct Watch {
     heard: Option<Instant>,        // when the supervisor last reported
     reported: Option<String>,      // the fault it reported, if any
     fault: Option<Option<String>>, // what the link was last told
-    nav_ready: Option<bool>,
     voice_ready: Option<bool>,
+    patrol_ready: Option<bool>,
     view_ready: Option<bool>,
 }
 
@@ -445,22 +474,68 @@ fn main() -> Result<(), RclrsError> {
         heard: None,
         reported: None,
         fault: None,
-        nav_ready: None,
         voice_ready: None,
+        patrol_ready: None,
         view_ready: None,
     });
 
+    let tx = to_link.clone();
     let _health = worker.create_subscription(
         "/diagnostics",
-        |watch: &mut Watch, report: DiagnosticArray| {
-            let supervisor = |s: &&DiagnosticStatus| s.name == "mio_safety_supervisor";
-            if let Some(status) = report.status.iter().find(supervisor) {
-                watch.heard = Some(Instant::now());
-                watch.reported =
-                    (status.level != DiagnosticStatus::OK).then(|| status.message.clone());
+        move |watch: &mut Watch, report: DiagnosticArray| {
+            for status in &report.status {
+                if status.name == "mio_safety_supervisor" {
+                    watch.heard = Some(Instant::now());
+                    watch.reported =
+                        (status.level != DiagnosticStatus::OK).then(|| status.message.clone());
+                } else if status.name == "mio_docking" {
+                    let value = |key: &str| {
+                        let found = status.values.iter().find(|v| v.key == key);
+                        found.map(|v| v.value.clone()).unwrap_or_default()
+                    };
+                    let _ = tx.send(FromRobot::DockingDiag {
+                        message: status.message.clone(),
+                        last_failure: value("last_failure"),
+                    });
+                }
             }
         },
     )?;
+
+    // mio_docking's nodes: mio_power docks (with its ladder, and on its own at low battery),
+    // mio_patrol walks a route. Their latched states are all the gateway needs to report runs.
+    let latched = || QoSProfile::default().keep_last(1).transient_local();
+    let tx = to_link.clone();
+    let _battery = node.create_subscription("battery_state", move |b: BatteryState| {
+        let charging = b.power_supply_status == BatteryState::POWER_SUPPLY_STATUS_CHARGING
+            || b.power_supply_status == BatteryState::POWER_SUPPLY_STATUS_FULL;
+        let _ = tx.send(FromRobot::Battery {
+            percentage: b.percentage as f64 * 100.0,
+            voltage: b.voltage as f64,
+            charging,
+        });
+    })?;
+    let (tx, log) = (to_link.clone(), logger.clone());
+    let _dock_state =
+        node.create_subscription("/mio/dock/state".qos(latched()), move |m: Text| {
+            log_info!(&log, "dock: {}", m.data);
+            let _ = tx.send(FromRobot::DockState(m.data));
+        })?;
+    let (tx, log) = (to_link.clone(), logger.clone());
+    let _patrol_state =
+        node.create_subscription("/mio/patrol/state".qos(latched()), move |m: Text| {
+            log_info!(&log, "patrol: {}", m.data);
+            let _ = tx.send(FromRobot::PatrolState(m.data));
+        })?;
+    let dock = node.create_client::<Trigger>("/mio/dock")?;
+    let undock = node.create_client::<Trigger>("/mio/undock")?;
+    let patrol_start = node.create_client::<Trigger>("/mio/patrol/start")?;
+    let patrol_stop = node.create_client::<Trigger>("/mio/patrol/stop")?;
+    let patrol_route = node.create_client::<SetParameters>("/mio_patrol/set_parameters")?;
+    // An action server exists from the moment its node does; it takes goals only once the node is
+    // active. So "ready" is the lifecycle state, not the server being there.
+    let navigator = node.create_client::<GetState>("/bt_navigator/get_state")?;
+    let docking_server = node.create_client::<GetState>("/docking_server/get_state")?;
 
     // What the robot says aloud: a reminder due, or the Brain's `voice.speak`. The speaker
     // (`mio_voice`'s `mio_say`) speaks it; the voice counts as there only while one is subscribed.
@@ -473,6 +548,8 @@ fn main() -> Result<(), RclrsError> {
         say.clone(),
         grant.clone(),
     );
+    let (docker, patroller) = (dock.clone(), patrol_start.clone());
+    let (navigator, docking_server) = (navigator.clone(), docking_server.clone());
     let _watchdog =
         worker.create_timer_repeating(Duration::from_millis(500), move |watch: &mut Watch| {
             let silent = watch.heard.unwrap_or(start).elapsed() > SUPERVISOR_SILENT_AFTER;
@@ -485,15 +562,20 @@ fn main() -> Result<(), RclrsError> {
                 watch.fault = Some(fault.clone());
                 let _ = tx.send(FromRobot::Fault(fault));
             }
-            let ready = client.server_is_available().unwrap_or(false);
-            if watch.nav_ready != Some(ready) {
-                watch.nav_ready = Some(ready);
-                let _ = tx.send(FromRobot::NavReady(ready));
-            }
+            // The session sends a manifest only when it changes, so these say it every tick.
+            let nav_up = client.server_is_available().unwrap_or(false);
+            when_active(&navigator, nav_up, &tx, FromRobot::NavReady);
             let voice = speaker.get_subscription_count().unwrap_or(0) > 0;
             if watch.voice_ready != Some(voice) {
                 watch.voice_ready = Some(voice);
                 let _ = tx.send(FromRobot::VoiceReady(voice));
+            }
+            let docking_up = docker.service_is_ready().unwrap_or(false);
+            when_active(&docking_server, docking_up, &tx, FromRobot::DockingReady);
+            let patrol = patroller.service_is_ready().unwrap_or(false);
+            if watch.patrol_ready != Some(patrol) {
+                watch.patrol_ready = Some(patrol);
+                let _ = tx.send(FromRobot::PatrolReady(patrol));
             }
             let view = stream.service_is_ready().unwrap_or(false);
             if watch.view_ready != Some(view) {
@@ -592,6 +674,49 @@ fn main() -> Result<(), RclrsError> {
                         let _ = cancellation.cancel().await;
                     }
                 }
+                // Each call runs on its own, so a service that never answers holds up nothing
+                // else; the session refuses the command after ANSWER_WITHIN.
+                Robot::Dock { ref corr_id } | Robot::Undock { ref corr_id } => {
+                    let service = if matches!(command, Robot::Dock { .. }) {
+                        dock.clone()
+                    } else {
+                        undock.clone()
+                    };
+                    let (tx, corr_id) = (tx.clone(), corr_id.clone());
+                    let _call = commands.run(async move {
+                        let (ok, message) = trigger(&service).await;
+                        let _ = tx.send(FromRobot::DockAnswered {
+                            corr_id,
+                            ok,
+                            message,
+                        });
+                    });
+                }
+                Robot::Patrol { corr_id, route } => {
+                    let (start, stop, set) = (
+                        patrol_start.clone(),
+                        patrol_stop.clone(),
+                        patrol_route.clone(),
+                    );
+                    let tx = tx.clone();
+                    let _call = commands.run(async move {
+                        // Whatever is running ends first: a second start replaces it (protocol #29).
+                        trigger(&stop).await;
+                        let (ok, message) = match set_route(&set, route).await {
+                            Err(why) => (false, why),
+                            Ok(()) => trigger(&start).await,
+                        };
+                        let _ = tx.send(FromRobot::PatrolAnswered {
+                            corr_id,
+                            ok,
+                            message,
+                        });
+                    });
+                }
+                Robot::StopPatrol => {
+                    let stop = patrol_stop.clone();
+                    let _call = commands.run(async move { trigger(&stop).await });
+                }
                 Robot::GrantView {
                     corr_id,
                     ticket,
@@ -647,6 +772,65 @@ fn main() -> Result<(), RclrsError> {
     Ok(())
 }
 
+/// Says `ready(true)` once the lifecycle node behind `state` is active and `up` holds too, and
+/// `ready(false)` otherwise. A node that has gone away says false at once, not after a call.
+fn when_active(
+    state: &Client<GetState>,
+    up: bool,
+    tx: &UnboundedSender<FromRobot>,
+    ready: fn(bool) -> FromRobot,
+) {
+    if !up || !state.service_is_ready().unwrap_or(false) {
+        let _ = tx.send(ready(false));
+        return;
+    }
+    let answer = tx.clone();
+    let asked = state.call_then(&GetState_Request::default(), move |r: GetState_Response| {
+        let _ = answer.send(ready(r.current_state.id == State::PRIMARY_STATE_ACTIVE));
+    });
+    if asked.is_err() {
+        let _ = tx.send(ready(false));
+    }
+}
+
+/// Calls a std_srvs/Trigger: whether it said yes, and its message. Whether the service is there is
+/// the watchdog's to check; a call nobody answers is refused by the session after ANSWER_WITHIN.
+async fn trigger(client: &Client<Trigger>) -> (bool, String) {
+    let Ok(promise) = client.call(&Trigger_Request::default()) else {
+        return (false, "could not call the service".into());
+    };
+    match promise.await {
+        Ok(response) => {
+            let response: ros_env::std_srvs::srv::Trigger_Response = response;
+            (response.success, response.message)
+        }
+        Err(_) => (false, "no answer".into()),
+    }
+}
+
+/// Sets mio_patrol's `route` parameter, the list of place names it walks on its next start.
+async fn set_route(client: &Client<SetParameters>, route: Vec<String>) -> Result<(), String> {
+    let value = ParameterValue {
+        type_: ParameterType::PARAMETER_STRING_ARRAY,
+        string_array_value: route,
+        ..Default::default()
+    };
+    let request = SetParameters_Request {
+        parameters: vec![Parameter {
+            name: "route".into(),
+            value,
+        }],
+    };
+    let promise = client.call(&request).map_err(|e| e.to_string())?;
+    let response: ros_env::rcl_interfaces::srv::SetParameters_Response =
+        promise.await.map_err(|_| "no answer".to_string())?;
+    match response.results.first() {
+        Some(result) if result.successful => Ok(()),
+        Some(result) => Err(result.reason.clone()),
+        None => Err("no answer".into()),
+    }
+}
+
 /// What the robot said, as the session hears it.
 fn heard(session: &mut Session, event: FromRobot, now: Now, logger: &Logger) -> Vec<Out> {
     match event {
@@ -668,6 +852,29 @@ fn heard(session: &mut Session, event: FromRobot, now: Now, logger: &Logger) -> 
             Vec::new()
         }
         FromRobot::Fault(fault) => session.fault(fault, now),
+        FromRobot::DockingReady(ready) => session.docking_ready(ready, now),
+        FromRobot::PatrolReady(ready) => session.patrol_ready(ready, now),
+        FromRobot::Battery {
+            percentage,
+            voltage,
+            charging,
+        } => session.battery(percentage, voltage, charging, now),
+        FromRobot::DockState(state) => session.dock_state(&state, now),
+        FromRobot::DockingDiag {
+            message,
+            last_failure,
+        } => session.docking_diag(&message, &last_failure, now),
+        FromRobot::DockAnswered {
+            corr_id,
+            ok,
+            message,
+        } => session.dock_answered(&corr_id, ok, &message, now),
+        FromRobot::PatrolState(raw) => session.patrol_state(&raw, now),
+        FromRobot::PatrolAnswered {
+            corr_id,
+            ok,
+            message,
+        } => session.patrol_answered(&corr_id, ok, &message, now),
         FromRobot::Capture(shot) => session.capture(&shot, now).unwrap_or_else(|e| {
             log_error!(logger, "a capture the Brain would refuse was dropped: {e}");
             Vec::new()
